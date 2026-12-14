@@ -91,7 +91,10 @@ def sync_repo():
     log(f"Active branch: {branch}")
 
     log(f"Reconciling remote history with git pull --rebase origin {branch}...")
-    run_git_cmd(["pull", "--rebase", "origin", branch])
+    success_pull, pull_out = run_git_cmd(["pull", "--rebase", "origin", branch])
+    if not success_pull:
+        log(f"Pull rebase note/error (likely offline or diverged): {pull_out}. Aborting rebase to preserve local state.")
+        run_git_cmd(["rebase", "--abort"])
 
     backoff = 2
     for attempt in range(1, 4):
