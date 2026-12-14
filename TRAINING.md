@@ -23,7 +23,7 @@ Your exported TFLite model **must** match the tensor contract used by `TfliteWak
    - **NOISE** (15+ clips): quiet room tone, fan noise, keyboard taps, TV/ambient background.
 4. All clips are saved as **16 kHz, 16-bit mono PCM WAV** under:
    ```text
-   /sdcard/Android/data/com.manik.kanmani/files/training_data/
+   /sdcard/Android/data/com.manik.jarvis/files/training_data/
      ├── jarvis/
      ├── unknown/
      └── noise/
@@ -36,7 +36,7 @@ Your exported TFLite model **must** match the tensor contract used by `TfliteWak
 With USB debugging enabled:
 
 ```powershell
-adb pull /sdcard/Android/data/com.manik.kanmani/files/training_data .\jarvis_dataset
+adb pull /sdcard/Android/data/com.manik.jarvis/files/training_data .\jarvis_dataset
 ```
 
 ---

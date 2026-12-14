@@ -4,13 +4,13 @@ plugins {
 }
 
 android {
-    namespace = "com.manik.kanmani"
+    namespace = "com.manik.jarvis"
     compileSdk {
         version = release(37)
     }
 
     defaultConfig {
-        applicationId = "com.manik.kanmani"
+        applicationId = "com.manik.jarvis"
         minSdk = 24
         targetSdk = 37
         versionCode = 1
