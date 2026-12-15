@@ -1,6 +1,6 @@
 # Retraining the Jarvis Wake-Word Model (`jarvis_wake_word.tflite`)
 
-Until `app/src/main/assets/jarvis_wake_word.tflite` is trained and placed in `app/src/main/assets/`, `TfliteWakeWordDetector` automatically falls back to the legacy `kanmani_wake_word.tflite` asset. Once you add `jarvis_wake_word.tflite`, the app loads it automatically and you can delete `kanmani_wake_word.tflite`.
+Until `app/src/main/assets/jarvis_wake_word.tflite` is trained and placed in `app/src/main/assets/`, `TfliteWakeWordDetector` falls back to any existing `.tflite` asset in `app/src/main/assets/`. Once you add `jarvis_wake_word.tflite`, the app loads it automatically and you can delete the legacy `.tflite` file.
 
 ---
 
@@ -110,6 +110,6 @@ print("Output:", interpreter.get_output_details()[0]["shape"], interpreter.get_o
 ## 6. Deploy & Tune Threshold
 
 1. Copy `jarvis_wake_word.tflite` into `app/src/main/assets/jarvis_wake_word.tflite`.
-2. Delete the legacy `app/src/main/assets/kanmani_wake_word.tflite` once verified.
+2. Delete the legacy wake-word `.tflite` file in `app/src/main/assets/` once verified.
 3. Rebuild and install the app (`gradlew.bat assembleDebug`).
 4. Tune **Wake-Word Threshold** in **Settings** (`0.15`–`0.85`) against real background noise on your device.

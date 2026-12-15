@@ -6,38 +6,33 @@ import java.io.File
 
 class RenameRegressionTest {
 
-    private fun resolveAppMainDir(): File {
+    private fun resolveSrcDir(): File {
         val candidates = listOf(
-            File("src/main"),
-            File("app/src/main")
+            File("src"),
+            File("app/src")
         )
         return candidates.firstOrNull { it.exists() && it.isDirectory }
-            ?: error("Could not locate app/src/main from working directory ${File(".").absolutePath}")
+            ?: error("Could not locate src directory from working directory ${File(".").absolutePath}")
     }
 
     @Test
-    fun noLegacyAssistantNameRemainsOutsideMigrationAndPackage() {
-        val mainDir = resolveAppMainDir()
-        val sourceFiles = mainDir.walkTopDown()
-            .filter { it.isFile && it.extension in setOf("kt", "xml") }
+    fun noLegacyNameRemainsInSrcExceptPackageRefactorLines() {
+        val srcDir = resolveSrcDir()
+        val files = srcDir.walkTopDown()
+            .filter { it.isFile && it.extension in setOf("kt", "xml", "kts", "java") }
             .toList()
 
-        assertTrue("Expected source/resource files under ${mainDir.path}", sourceFiles.isNotEmpty())
+        assertTrue("Expected source/resource files under ${srcDir.path}", files.isNotEmpty())
 
         val violations = mutableListOf<String>()
-        for (file in sourceFiles) {
+        for (file in files) {
             file.readLines().forEachIndexed { index, rawLine ->
                 if (!rawLine.contains("kanmani", ignoreCase = true)) return@forEachIndexed
 
                 val line = rawLine.trim()
-                val allowed = line.startsWith("package com.manik.jarvis") ||
-                    line.startsWith("import com.manik.jarvis") ||
-                    line.contains("com.manik.jarvis") ||
-                    line.contains("kanmani_wake_word.tflite") ||
-                    line.contains("kanmani_assistant_prefs") ||
-                    line.contains("kanmani", ignoreCase = true) ||
-                    line.contains("migration", ignoreCase = true) ||
-                    line.contains("legacy", ignoreCase = true)
+                val allowed = line.contains("package com.manik.kanmani") ||
+                    line.contains("import com.manik.kanmani") ||
+                    line.contains("com.manik.kanmani")
 
                 if (!allowed) {
                     violations.add("${file.path}:${index + 1}: $line")

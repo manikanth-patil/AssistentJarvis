@@ -1,3 +1,11 @@
 # JARVIS – Personal AI Assistant
 
-A Python-based personal AI assistant designed for desktop systems, featuring voice interaction, intelligent responses, and automation. Android integration is planned for a future phase.
+A self-contained Android (Kotlin + Jetpack Compose) voice assistant featuring a sci-fi HUD, local-first device commands, direct HTTPS Google Gemini integration, on-device TFLite wake-word detection, deep male TTS controls, and a guided wake-word trainer.
+
+## Build & Test (Android)
+
+```cmd
+gradlew.bat clean assembleDebug testDebugUnitTest lintDebug
+```
+
+See [TRAINING.md](TRAINING.md) for instructions on recording samples and retraining `app/src/main/assets/jarvis_wake_word.tflite`.

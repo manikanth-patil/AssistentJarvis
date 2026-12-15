@@ -137,7 +137,7 @@ fun SettingsBottomSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "KANMANI // SYSTEM CONFIG",
+                text = "JARVIS // SYSTEM CONFIG",
                 style = MaterialTheme.typography.headlineSmall,
                 color = hudColors.cyan
             )

@@ -13,7 +13,6 @@ import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,12 +23,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.manik.jarvis.ui.components.BootSequenceOverlay
+import com.manik.jarvis.ui.components.rememberReducedMotion
 import com.manik.jarvis.ui.screens.HudHomeScreen
 import com.manik.jarvis.ui.screens.OpenAppsBottomSheet
 import com.manik.jarvis.ui.screens.PhoneControlBottomSheet
@@ -51,7 +50,7 @@ import java.util.Locale
 class MainActivity : FragmentActivity(), TextToSpeech.OnInitListener {
 
     private var textToSpeech: TextToSpeech? = null
-    private var ttsInitialized = false
+    private var ttsInitialized by mutableStateOf(false)
     private lateinit var prefs: AssistantPreferences
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,9 +60,8 @@ class MainActivity : FragmentActivity(), TextToSpeech.OnInitListener {
         enableEdgeToEdge()
 
         setContent {
-            val settings = prefs.loadSettings()
             JarvisTheme {
-                KanmaniMainScreen(
+                JarvisMainScreen(
                     prefs = prefs,
                     textToSpeech = textToSpeech,
                     ttsInitialized = ttsInitialized
@@ -94,7 +92,7 @@ class MainActivity : FragmentActivity(), TextToSpeech.OnInitListener {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun KanmaniMainScreen(
+fun JarvisMainScreen(
     prefs: AssistantPreferences,
     textToSpeech: TextToSpeech?,
     ttsInitialized: Boolean
@@ -102,8 +100,7 @@ fun KanmaniMainScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val hudColors = LocalJarvisColors.current
-    val configuration = LocalConfiguration.current
-    val reducedMotion = MotionPolicy.isReducedMotion(configuration.fontScale)
+    val reducedMotion = rememberReducedMotion()
 
     var settings by remember { mutableStateOf(prefs.loadSettings()) }
     var reminders by remember { mutableStateOf(prefs.loadReminders()) }
@@ -111,7 +108,7 @@ fun KanmaniMainScreen(
         mutableStateListOf(
             ChatMessageRecord(
                 role = "assistant",
-                content = "Kanmani online. Voice systems ready, ${settings.userName}.",
+                content = "Jarvis online. Voice systems ready, ${settings.userName}.",
                 isAction = true
             )
         )
@@ -122,7 +119,11 @@ fun KanmaniMainScreen(
 
     var showBootSequence by remember { mutableStateOf(true) }
     var wakeWordModelLoaded by remember { mutableStateOf(true) }
-    var usingLegacyWakeModel by remember { mutableStateOf(false) }
+    var usingLegacyWakeModel by remember {
+        mutableStateOf(
+            !(context.assets.list("")?.contains("jarvis_wake_word.tflite") ?: false)
+        )
+    }
     var isAssistantActive by remember { mutableStateOf(true) }
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -169,27 +170,27 @@ fun KanmaniMainScreen(
         { text: String, voiceName: String, pitch: Float, speechRate: Float, onFinished: () -> Unit ->
             if (!settings.ttsEnabled || text.isBlank() || textToSpeech == null || !ttsInitialized) {
                 onFinished()
-                return@remember
-            }
-            try {
-                if (voiceName.isNotBlank()) {
-                    val voiceObj = textToSpeech.voices?.find { it.name == voiceName }
-                    if (voiceObj != null) textToSpeech.voice = voiceObj
-                }
-                textToSpeech.setPitch(pitch)
-                textToSpeech.setSpeechRate(speechRate)
-                textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, "KanmaniUtteranceId")
-                coroutineScope.launch {
-                    delay(300L)
-                    while (textToSpeech.isSpeaking) {
-                        delay(120L)
+            } else {
+                try {
+                    if (voiceName.isNotBlank()) {
+                        val voiceObj = textToSpeech.voices?.find { it.name == voiceName }
+                        if (voiceObj != null) textToSpeech.voice = voiceObj
                     }
-                    withContext(Dispatchers.Main) {
-                        onFinished()
+                    textToSpeech.setPitch(pitch)
+                    textToSpeech.setSpeechRate(speechRate)
+                    textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, "JarvisUtteranceId")
+                    coroutineScope.launch {
+                        delay(300L)
+                        while (textToSpeech.isSpeaking) {
+                            delay(120L)
+                        }
+                        withContext(Dispatchers.Main) {
+                            onFinished()
+                        }
                     }
+                } catch (_: Exception) {
+                    onFinished()
                 }
-            } catch (_: Exception) {
-                onFinished()
             }
         }
     }
@@ -250,7 +251,7 @@ fun KanmaniMainScreen(
             if (requiresAuth) {
                 requestUnlockWithBiometrics(
                     "Confirm Sensitive Action",
-                    "Verify fingerprint or PIN to allow Kanmani to run this command",
+                    "Verify fingerprint or PIN to allow Jarvis to run this command",
                     {
                         val localResult = PhoneActionHandler.executeParsedIntent(
                             context = context,
@@ -403,7 +404,7 @@ fun KanmaniMainScreen(
                 } else {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     val failures = failedAttemptTracker.recordFailure()
-                    Log.w("KanmaniVoiceLock", "Speaker verification mismatch; attempt=$failures")
+                    Log.w("JarvisVoiceLock", "Speaker verification mismatch; attempt=$failures")
                     val locked = failedAttemptTracker.isLockedOut()
                     isVoiceLockedOut = locked
                     orbStateHolder.dispatch(
@@ -417,7 +418,7 @@ fun KanmaniMainScreen(
                     if (locked) {
                         requestUnlockWithBiometrics(
                             "Voice Lock Locked Out",
-                            "Verify fingerprint or PIN to unlock Kanmani voice commands.",
+                            "Verify fingerprint or PIN to unlock Jarvis voice commands.",
                             {
                                 failedAttemptTracker.recordSuccess()
                                 isVoiceLockedOut = false

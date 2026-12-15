@@ -180,7 +180,7 @@ class AiClient(
         val user = settings.userName.ifBlank { "Mani" }
 
         val reply = when {
-            lower in listOf("hi", "hello", "hey", "hey jarvis", "hi jarvis", "hello jarvis", "hey kanmani", "hi kanmani", "hello kanmani") ||
+            lower in listOf("hi", "hello", "hey", "hey jarvis", "hi jarvis", "hello jarvis") ||
                 lower.startsWith("good morning") || lower.startsWith("good afternoon") || lower.startsWith("good evening") -> {
                 if (missingKeyNotice) {
                     "Hey $user! Local commands work right away, and to unlock Gemini AI chat, add your Gemini API key in Settings."

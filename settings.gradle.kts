@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "kanmani"
+rootProject.name = "jarvis"
 include(":app")

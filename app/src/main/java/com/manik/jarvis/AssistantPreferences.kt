@@ -43,9 +43,6 @@ class AssistantPreferences(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "jarvis_assistant_prefs"
-        // Legacy preferences name kept strictly for one-time migration from older installs.
-        private const val LEGACY_PREFS_NAME = "kanmani_assistant_prefs"
-        private const val KEY_MIGRATED = "migrated_from_legacy_prefs"
 
         private const val KEY_PROVIDER = "ai_provider"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
@@ -67,27 +64,6 @@ class AssistantPreferences(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    init {
-        migrateLegacyPreferencesIfNeeded()
-    }
-
-    private fun migrateLegacyPreferencesIfNeeded() {
-        if (prefs.getBoolean(KEY_MIGRATED, false)) return
-        val legacy = appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
-        val editor = prefs.edit()
-        if (legacy.all.isNotEmpty()) {
-            legacy.getString(KEY_PROVIDER, null)?.let { editor.putString(KEY_PROVIDER, it) }
-            legacy.getString(KEY_GEMINI_API_KEY, null)?.let { editor.putString(KEY_GEMINI_API_KEY, it) }
-            legacy.getString(KEY_GEMINI_MODEL, null)?.let { editor.putString(KEY_GEMINI_MODEL, it) }
-            legacy.getString(KEY_USER_NAME, null)?.let { editor.putString(KEY_USER_NAME, it) }
-            if (legacy.contains(KEY_TTS_ENABLED)) editor.putBoolean(KEY_TTS_ENABLED, legacy.getBoolean(KEY_TTS_ENABLED, true))
-            if (legacy.contains(KEY_KEEP_LISTENING)) editor.putBoolean(KEY_KEEP_LISTENING, legacy.getBoolean(KEY_KEEP_LISTENING, false))
-            if (legacy.contains(KEY_WAKE_THRESHOLD)) editor.putFloat(KEY_WAKE_THRESHOLD, legacy.getFloat(KEY_WAKE_THRESHOLD, 0.35f))
-            legacy.getString(KEY_REMINDERS, null)?.let { editor.putString(KEY_REMINDERS, it) }
-        }
-        editor.putBoolean(KEY_MIGRATED, true).apply()
-    }
 
     fun loadSettings(): AssistantSettings {
         val providerName = prefs.getString(KEY_PROVIDER, AiProvider.GEMINI.name)

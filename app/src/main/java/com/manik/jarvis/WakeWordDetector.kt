@@ -21,8 +21,7 @@ class TfliteWakeWordDetector(
 
     companion object {
         private const val TAG = "TfliteWakeWordDetector"
-        private const val PRIMARY_MODEL_FILENAME = "kanmani_wake_word.tflite"
-        private const val LEGACY_MODEL_FILENAME = "jarvis_wake_word.tflite"
+        private const val PRIMARY_MODEL_FILENAME = "jarvis_wake_word.tflite"
         private const val SAMPLE_RATE = 16000
         private const val WINDOW_SIZE = SAMPLE_RATE
         const val DEFAULT_THRESHOLD = 0.35f
@@ -43,7 +42,10 @@ class TfliteWakeWordDetector(
         return try {
             PRIMARY_MODEL_FILENAME to assetManager.openFd(PRIMARY_MODEL_FILENAME)
         } catch (_: Exception) {
-            LEGACY_MODEL_FILENAME to assetManager.openFd(LEGACY_MODEL_FILENAME)
+            val fallbackName = assetManager.list("")
+                ?.firstOrNull { it.endsWith(".tflite", ignoreCase = true) }
+                ?: throw java.io.FileNotFoundException("No wake-word .tflite asset found")
+            fallbackName to assetManager.openFd(fallbackName)
         }
     }
 
@@ -72,7 +74,7 @@ class TfliteWakeWordDetector(
             }
 
             modelLoaded = true
-            usingLegacyModel = (loadedName == LEGACY_MODEL_FILENAME)
+            usingLegacyModel = (loadedName != PRIMARY_MODEL_FILENAME)
             Log.i(TAG, "Loaded wake-word model: $loadedName (legacy=$usingLegacyModel)")
         } catch (e: Exception) {
             interpreter?.close()

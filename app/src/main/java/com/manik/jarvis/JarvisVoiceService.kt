@@ -72,7 +72,7 @@ class JarvisVoiceService : Service() {
         val modelLoaded = wakeWordDetector.isModelLoaded()
         val statusText = when {
             !modelLoaded -> "Wake-word model unavailable — tap to open Jarvis"
-            wakeWordDetector.isUsingLegacyModel() -> "Legacy wake model active — tap to train 'Jarvis'"
+            wakeWordDetector.isUsingLegacyModel() -> "Wake word needs retraining for Jarvis - tap the orb to talk."
             else -> "Listening for 'Jarvis'..."
         }
 

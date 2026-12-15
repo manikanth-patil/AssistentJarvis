@@ -288,7 +288,7 @@ fun HudHomeScreen(
                             .padding(bottom = 6.dp)
                     ) {
                         Text(
-                            text = "LEGACY WAKE MODEL ACTIVE // TAP TO TRAIN 'JARVIS' (30+ CLIPS)",
+                            text = "Wake word needs retraining for Jarvis - tap the orb to talk.",
                             style = MaterialTheme.typography.labelSmall,
                             color = hudColors.amber
                         )
@@ -439,7 +439,7 @@ private fun HudTopBar(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "KANMANI // HUD",
+                    text = "JARVIS // HUD",
                     style = MaterialTheme.typography.headlineSmall,
                     color = hudColors.cyan,
                     maxLines = 1,
