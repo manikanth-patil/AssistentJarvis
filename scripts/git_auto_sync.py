@@ -22,7 +22,7 @@ def log(msg):
 
 def check_internet():
     try:
-        urlopen("https://github.com", timeout=5)
+        urlopen("https://github.com", timeout=3)
         return True
     except Exception:
         return False
@@ -60,7 +60,7 @@ def sync_repo():
         parts = line.split(maxsplit=1)
         if len(parts) == 2:
             fpath = parts[1].strip('"')
-            if any(ex in fpath for ex in ["app/build", ".gradle", "build", ".idea/workspace.xml", "scripts/git_auto_sync.log", "scripts/git_auto_sync.pid", ".env", "local.properties"]):
+            if any(ex in fpath for ex in ["app/build", ".gradle", "build", ".idea/workspace.xml", "scripts/git_auto_sync.log", "scripts/git_auto_sync.pid", ".env", "local.properties", "*.tmp"]):
                 continue
             real_changes.append(fpath)
 
@@ -83,17 +83,17 @@ def sync_repo():
 
     log(f"Committed successfully: {commit_msg}")
 
-    if not check_internet():
-        log("No internet connection detected. Will retry push on next sync cycle.")
-        return
-
     branch = get_current_branch()
     log(f"Active branch: {branch}")
+
+    if not check_internet():
+        log("No internet connection detected (offline environment). Local commit created successfully and queued for push.")
+        return
 
     log(f"Reconciling remote history with git pull --rebase origin {branch}...")
     success_pull, pull_out = run_git_cmd(["pull", "--rebase", "origin", branch])
     if not success_pull:
-        log(f"Pull rebase note/error (likely offline or diverged): {pull_out}. Aborting rebase to preserve local state.")
+        log(f"Pull rebase note/error: {pull_out}. Aborting rebase to preserve local state.")
         run_git_cmd(["rebase", "--abort"])
 
     backoff = 2
@@ -109,7 +109,7 @@ def sync_repo():
                 time.sleep(backoff)
                 backoff *= 2
             else:
-                log("Max push attempts reached. Will retry later.")
+                log("Max push attempts reached. Will retry on next change.")
 
 def main():
     pid_path = PID_FILE
@@ -126,7 +126,6 @@ def main():
     pid_path.write_text(str(os.getpid()))
     log(f"Jarvis Git Auto-Sync Daemon started (PID {os.getpid()}).")
 
-    last_checked_mtime = {}
     ignore_dirs = {".git", "build", ".gradle", ".idea"}
 
     def scan_files():
@@ -134,6 +133,8 @@ def main():
         for p in REPO_PATH.rglob("*"):
             if p.is_file():
                 if any(part in ignore_dirs for part in p.parts):
+                    continue
+                if p.suffix == ".tmp":
                     continue
                 try:
                     files[p] = p.stat().st_mtime
