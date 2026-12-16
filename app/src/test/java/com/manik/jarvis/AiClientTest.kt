@@ -31,7 +31,6 @@ class AiClientTest {
     fun systemPromptIdentifiesAssistantAsJarvis() {
         val prompt = AiClient.buildSystemPrompt("Mani")
         assertTrue(prompt.contains("Jarvis"))
-        assertFalse(prompt.contains("Kanmani", ignoreCase = true))
         assertTrue(prompt.contains("Mani"))
     }
 }

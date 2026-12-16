@@ -27,3 +27,8 @@ training_data/
 .cxx
 scripts/git_auto_sync.log
 scripts/git_auto_sync.pid
+wakeword_dataset/
+wakeword_training/
+*.keras
+.venv*/
+__pycache__/
