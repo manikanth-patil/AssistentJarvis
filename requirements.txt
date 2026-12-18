@@ -1,0 +1,26 @@
+# JARVIS Windows 11 ARM64 Desktop Dependencies
+# Core GUI & System Tray (official win_arm64 abi3 wheels)
+PySide6>=6.8.0
+
+# Audio capture & numerical DSP (official win_arm64 wheels)
+numpy>=2.0.0
+sounddevice>=0.5.3
+
+# Windows APIs, SAPI5 TTS & system telemetry
+pywin32>=308
+pyttsx3>=2.98
+psutil>=6.0.0
+
+# On-device AI runtime (official win_arm64 wheel)
+onnxruntime>=1.19.2
+
+# Optional local wake-word / STT engines (ARM64 compatible; fallbacks built in)
+# Uncomment or install if wheels are available for your Python minor version:
+# openwakeword>=0.6.0
+# faster-whisper>=1.1.0
+# pywhispercpp>=1.2.0
+
+# Document reading, testing, and security auditing
+pypdf>=5.1.0
+pytest>=8.3.0
+pip-audit>=2.7.0

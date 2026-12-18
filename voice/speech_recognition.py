@@ -1,0 +1,194 @@
+"""Local speech recognition for JARVIS Desktop (Windows 11 ARM64 compatible).
+
+Evaluates and supports in priority order:
+1. faster-whisper (tiny.en / base.en CPU int8, when ctranslate2 ARM64 wheel is present)
+2. pywhispercpp (whisper.cpp native ARM64 fallback)
+3. Windows native System.Speech.Recognition offline dictation on captured WAV audio
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from typing import Optional
+
+from voice.audio_manager import AudioManager
+
+logger = logging.getLogger("jarvis.voice.stt")
+
+
+@dataclass
+class TranscriptionResult:
+    ok: bool
+    text: str
+    engine: str
+    error: Optional[str] = None
+
+
+class SpeechRecognizer:
+    """Transcribes user voice commands locally on Windows 11 ARM64."""
+
+    def __init__(
+        self,
+        audio_manager: AudioManager,
+        preferred_engine: str = "auto",
+        whisper_model_size: str = "tiny.en",
+    ) -> None:
+        self.audio_manager = audio_manager
+        self.preferred_engine = preferred_engine
+        self.whisper_model_size = whisper_model_size
+        self._faster_whisper_model = None
+        self._whisper_cpp_model = None
+        self.active_engine = self._detect_best_engine()
+
+    def _detect_best_engine(self) -> str:
+        if self.preferred_engine == "faster_whisper" and self._can_import("faster_whisper"):
+            return "faster_whisper"
+        if self.preferred_engine == "whisper_cpp" and self._can_import("pywhispercpp"):
+            return "whisper_cpp"
+        if self.preferred_engine == "windows_sapi":
+            return "windows_sapi"
+
+        if self._can_import("faster_whisper"):
+            return "faster_whisper"
+        if self._can_import("pywhispercpp"):
+            return "whisper_cpp"
+        return "windows_sapi"
+
+    @staticmethod
+    def _can_import(module_name: str) -> bool:
+        try:
+            __import__(module_name)
+            return True
+        except Exception:
+            return False
+
+    def listen_and_transcribe(
+        self,
+        max_duration_sec: float = 8.0,
+        on_rms=None,
+    ) -> TranscriptionResult:
+        pcm_bytes = self.audio_manager.capture_command_pcm(
+            max_duration_sec=max_duration_sec,
+            on_rms=on_rms,
+        )
+        if not pcm_bytes:
+            return TranscriptionResult(
+                ok=False,
+                text="",
+                engine=self.active_engine,
+                error="No speech detected from microphone.",
+            )
+        return self.transcribe_pcm(pcm_bytes)
+
+    def transcribe_pcm(self, pcm_bytes: bytes) -> TranscriptionResult:
+        if not pcm_bytes:
+            return TranscriptionResult(ok=False, text="", engine=self.active_engine, error="Empty audio buffer.")
+
+        if self.active_engine == "faster_whisper":
+            res = self._transcribe_faster_whisper(pcm_bytes)
+            if res.ok:
+                return res
+            logger.warning("faster-whisper failed (%s); falling back to Windows SAPI.", res.error)
+
+        if self.active_engine == "whisper_cpp":
+            res = self._transcribe_whisper_cpp(pcm_bytes)
+            if res.ok:
+                return res
+            logger.warning("pywhispercpp failed (%s); falling back to Windows SAPI.", res.error)
+
+        return self._transcribe_windows_sapi(pcm_bytes)
+
+    def _transcribe_faster_whisper(self, pcm_bytes: bytes) -> TranscriptionResult:
+        try:
+            import numpy as np
+            from faster_whisper import WhisperModel
+
+            if self._faster_whisper_model is None:
+                self._faster_whisper_model = WhisperModel(
+                    self.whisper_model_size,
+                    device="cpu",
+                    compute_type="int8",
+                )
+            audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            segments, _ = self._faster_whisper_model.transcribe(audio, language="en", vad_filter=True)
+            text = " ".join(seg.text.strip() for seg in segments).strip()
+            if not text:
+                return TranscriptionResult(ok=False, text="", engine="faster_whisper", error="Could not understand speech.")
+            return TranscriptionResult(ok=True, text=text, engine="faster_whisper")
+        except Exception as exc:
+            return TranscriptionResult(ok=False, text="", engine="faster_whisper", error=str(exc))
+
+    def _transcribe_whisper_cpp(self, pcm_bytes: bytes) -> TranscriptionResult:
+        try:
+            import numpy as np
+            from pywhispercpp.model import Model
+
+            if self._whisper_cpp_model is None:
+                self._whisper_cpp_model = Model(self.whisper_model_size)
+            audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            segments = self._whisper_cpp_model.transcribe(audio)
+            text = " ".join(getattr(seg, "text", "").strip() for seg in segments).strip()
+            if not text:
+                return TranscriptionResult(ok=False, text="", engine="whisper_cpp", error="Could not understand speech.")
+            return TranscriptionResult(ok=True, text=text, engine="whisper_cpp")
+        except Exception as exc:
+            return TranscriptionResult(ok=False, text="", engine="whisper_cpp", error=str(exc))
+
+    def _transcribe_windows_sapi(self, pcm_bytes: bytes) -> TranscriptionResult:
+        if os.name != "nt":
+            return TranscriptionResult(
+                ok=False,
+                text="",
+                engine="windows_sapi",
+                error="Windows System.Speech requires Windows.",
+            )
+
+        wav_bytes = AudioManager.pcm_to_wav_bytes(pcm_bytes)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_bytes)
+                tmp_path = Path(tmp.name)
+
+            ps_exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            if not Path(ps_exe).exists():
+                ps_exe = shutil.which("powershell.exe") or "powershell.exe"
+
+            escaped = str(tmp_path).replace("'", "''")
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
+                "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
+                f"$rec.SetInputToWaveFile('{escaped}'); "
+                "$out = @(); "
+                "while (($r = $rec.Recognize()) -ne $null) { $out += $r.Text }; "
+                "$rec.Dispose(); "
+                "Write-Output ($out -join ' ')"
+            )
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [ps_exe, "-NoProfile", "-STA", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=creationflags,
+            )
+            text = proc.stdout.strip()
+            if proc.returncode == 0 and text:
+                return TranscriptionResult(ok=True, text=text, engine="windows_sapi")
+            err = proc.stderr.strip() or "No speech recognized."
+            return TranscriptionResult(ok=False, text="", engine="windows_sapi", error=err)
+        except Exception as exc:
+            return TranscriptionResult(ok=False, text="", engine="windows_sapi", error=str(exc))
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
