@@ -140,3 +140,13 @@ JARVIS operates through a **strict tool allowlist** (`core/tool_manager.py`) and
 - Wake-word monitoring stays active while the app is open or minimized to the Windows system tray.
 - Wake-word detection does **not** run when the application is completely closed or when Windows locks the screen / blocks microphone privacy access.
 - Enabling **Start JARVIS automatically with Windows** in Settings registers `pythonw.exe main.py --minimized` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+---
+
+## Git Push Helper
+
+Once your `origin` remote and tracking branch are configured, push changes safely (without force-pushing) using:
+
+```cmd
+D:\JarvisDesktop\scripts\git_push.cmd "Your commit message"
+```
