@@ -2,7 +2,7 @@
 
 A self-contained Android (Kotlin + Jetpack Compose) voice assistant featuring a sci-fi HUD, local-first device commands, direct HTTPS Google Gemini integration, on-device TFLite wake-word detection, deep male TTS controls, and a guided wake-word trainer.
 
-## Build & Test (Android)
+## Build & Test (Android).
 
 ```cmd
 gradlew.bat clean assembleDebug testDebugUnitTest lintDebug
