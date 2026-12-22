@@ -1,6 +1,6 @@
 # JARVIS — Personal Windows AI Desktop Assistant
 
-A modular, futuristic Windows 11 desktop AI assistant built in Python (`D:\JarvisDesktop`) with native Windows ARM64 compatibility (Snapdragon X / Samsung Galaxy Book 4 Edge), Google Gemini multi-turn intelligence, local voice wake-word/STT/TTS, allowlisted computer automation, SQLite persistent memory, and a PySide6 HUD with system tray support..
+A modular, futuristic Windows 11 desktop AI assistant built in Python (`D:\JarvisDesktop`) with native Windows ARM64 compatibility (Snapdragon X / Samsung Galaxy Book 4 Edge), Google Gemini multi-turn intelligence, local voice wake-word/STT/TTS, allowlisted computer automation, SQLite persistent memory, and a PySide6 HUD with system tray support.
 
 > **Project separation:** This desktop assistant lives exclusively in `D:\JarvisDesktop` and does **not** touch the Android project in `D:\kanmani`.
 
