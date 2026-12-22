@@ -178,7 +178,7 @@ def _default_project_dirs() -> List[str]:
 @dataclass
 class JarvisSettings:
     user_title: str = "sir"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     wake_word_enabled: bool = True
     wake_word_engine: str = "auto"  # auto | openwakeword | sapi_grammar
     wake_word_threshold: float = 0.45
@@ -193,11 +193,23 @@ class JarvisSettings:
     approved_directories: List[str] = field(default_factory=_default_approved_dirs)
     project_directories: List[str] = field(default_factory=_default_project_dirs)
     piper_model_path: str = ""
+    mic_device_index: Optional[int] = None
+    speech_locale: str = "en-IN"
+    system_audio_buffer_seconds: int = 120
+    proactive_enabled: bool = True
     windows_hello_enabled: bool = True
     restricted_reauth_ttl_seconds: int = 180
     require_pin_for_restricted: bool = True
     performance_mode: str = "Balanced"  # High | Balanced | Battery saver
     reduce_motion: Optional[bool] = None  # None -> auto-detect Windows animation setting
+    camera_id: str = ""
+    gesture_profile: str = "default"  # default | media | presentation
+    virtual_mouse_enabled: bool = False
+    mouse_sensitivity: float = 1.25
+    mouse_smoothing: float = 0.65
+    gesture_min_confidence: float = 0.72
+    gesture_mirror_x: bool = True
+    gesture_require_raise_hold: bool = True
 
 
 class ConfigManager:
@@ -222,7 +234,13 @@ class ConfigManager:
             raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
             defaults = asdict(JarvisSettings())
             defaults.update({k: v for k, v in raw.items() if k in defaults})
-            return JarvisSettings(**defaults)
+            # Auto-migrate deprecated Gemini 2.x Flash defaults to the currently supported model.
+            if str(defaults.get("gemini_model", "")).strip() in {"", "gemini-2.5-flash", "gemini-2.0-flash", "models/gemini-2.5-flash"}:
+                defaults["gemini_model"] = "gemini-3.5-flash-lite"
+            settings = JarvisSettings(**defaults)
+            if raw.get("gemini_model") != settings.gemini_model:
+                self.save_settings(settings)
+            return settings
         except Exception:
             return JarvisSettings()
 
@@ -233,7 +251,7 @@ class ConfigManager:
         )
 
     def set_api_key(self, api_key: str) -> None:
-        cleaned = api_key.strip()
+        cleaned = api_key.strip().strip('"').strip("'")
         if not cleaned:
             self.delete_api_key()
             return

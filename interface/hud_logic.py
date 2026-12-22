@@ -10,23 +10,28 @@ from typing import Dict, List
 
 @dataclass(frozen=True)
 class HudTheme:
-    """Centralized color palette for the sci-fi JARVIS HUD."""
+    """Centralized Obsidian/Graphite Spatial OS palette for JARVIS."""
 
     bg_void: str = "#05080D"
-    bg_panel: str = "#07101B"
-    bg_panel_elevated: str = "#0A1726"
-    bg_input: str = "#081523"
-    bg_button: str = "#0B3348"
-    bg_danger: str = "#5C1018"
-    bg_warn: str = "#4D2C06"
+    bg_panel: str = "#0C1018"
+    bg_panel_elevated: str = "#131A26"
+    bg_input: str = "#0A0E16"
+    bg_button: str = "#141E2E"
+    bg_danger: str = "#38121A"
+    bg_warn: str = "#33220B"
     cyan: str = "#00E5FF"
     electric_blue: str = "#2979FF"
     amber: str = "#FFB300"
     red: str = "#FF3D3D"
     green: str = "#39FF88"
-    text_primary: str = "#E6F8FF"
-    text_muted: str = "#7CC4DB"
-    border_subtle: str = "#0E4B68"
+    text_primary: str = "#F1F6FC"
+    text_muted: str = "#8C9FB6"
+    border_subtle: str = "#1B2433"
+    hairline_light: str = "#263246"
+    cyan_soft: str = "#38BDF8"
+    indigo_soft: str = "#6366F1"
+    font_ui: str = "'Segoe UI Variable Display', 'Segoe UI', sans-serif"
+    font_mono: str = "'Cascadia Mono', 'Consolas', monospace"
 
 
 THEME = HudTheme()
@@ -35,22 +40,29 @@ ORB_STATES = (
     "IDLE",
     "LISTENING",
     "THINKING",
+    "EXECUTING",
     "SPEAKING",
+    "CAMERA_VISION",
+    "GESTURE",
     "CONFIRM",
     "ERROR",
     "LOCKED",
     "EMERGENCY_STOP",
 )
 
-SIMULATOR_STATES = (
-    "IDLE",
-    "LISTENING",
-    "THINKING",
-    "SPEAKING",
-    "CONFIRM",
-    "ERROR",
-    "LOCKED",
-    "EMERGENCY_STOP",
+SIMULATOR_STATES = ORB_STATES
+
+NEXUS_SCREENS = (
+    ("COMMAND_CENTRE", "Command Centre"),
+    ("AI_BRAIN", "AI Brain"),
+    ("LIVE_AUTOMATIONS", "Automations"),
+    ("WORKFLOW_STUDIO", "Workflows"),
+    ("SYSTEM_MONITOR", "System Monitor"),
+    ("VOICE_CENTRE", "Voice Centre"),
+    ("FILE_INTELLIGENCE", "File Intelligence"),
+    ("SECURITY_CENTRE", "Security"),
+    ("ACTIVITY_HISTORY", "History"),
+    ("SETTINGS", "Settings"),
 )
 
 
@@ -152,15 +164,21 @@ def map_assistant_to_orb_state(
     assistant_state: str,
     is_locked: bool = False,
     emergency_stopped: bool = False,
+    camera_active: bool = False,
+    gesture_active: bool = False,
 ) -> str:
-    """Resolve authoritative OrbVisualState from coordinator state, PIN lock, and emergency stop."""
+    """Resolve authoritative OrbVisualState from coordinator state, camera/gesture activity, PIN lock, and E-Stop."""
     if emergency_stopped:
         return "EMERGENCY_STOP"
     norm = (assistant_state or "IDLE").strip().upper()
     if norm == "ERROR":
         return "ERROR"
-    if norm in {"LISTENING", "THINKING", "SPEAKING", "CONFIRM"}:
+    if norm in {"LISTENING", "THINKING", "EXECUTING", "SPEAKING", "CONFIRM", "CAMERA_VISION", "GESTURE"}:
         return norm
+    if gesture_active:
+        return "GESTURE"
+    if camera_active:
+        return "CAMERA_VISION"
     if is_locked:
         return "LOCKED"
     return "IDLE"

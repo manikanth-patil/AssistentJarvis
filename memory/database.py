@@ -56,8 +56,34 @@ class MemoryDatabase:
                     tool_name TEXT NOT NULL,
                     status TEXT NOT NULL,
                     detail TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS todos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 2,
+                    due_date TEXT NOT NULL DEFAULT '',
+                    done INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS custom_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trigger_phrase TEXT NOT NULL UNIQUE,
+                    action_text TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
+            # Safely migrate existing task_audit / todos tables.
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_audit)").fetchall()}
+            if "duration_ms" not in cols:
+                conn.execute("ALTER TABLE task_audit ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;")
+            tcols = {row["name"] for row in conn.execute("PRAGMA table_info(todos)").fetchall()}
+            if "priority" not in tcols:
+                conn.execute("ALTER TABLE todos ADD COLUMN priority INTEGER NOT NULL DEFAULT 2;")
+            if "due_date" not in tcols:
+                conn.execute("ALTER TABLE todos ADD COLUMN due_date TEXT NOT NULL DEFAULT '';")
             conn.commit()

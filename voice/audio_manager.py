@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import io
 import logging
 import threading
 import time
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 import wave
 
 logger = logging.getLogger("jarvis.voice.audio")
@@ -20,21 +21,56 @@ class AudioStatus:
     is_paused: bool
     is_speaking: bool
     current_rms: float
+    device_index: Optional[int] = None
 
 
 class AudioManager:
-    """Coordinates microphone access, TTS speaking guard, and VAD recording."""
+    """Coordinates microphone selection, TTS feedback guard, and noise-adaptive VAD capture."""
 
     SAMPLE_RATE = 16000
     CHANNELS = 1
 
-    def __init__(self) -> None:
+    def __init__(self, input_device_index: Optional[int] = None) -> None:
         self._lock = threading.Lock()
         self._is_speaking = False
         self._last_spoke_at = 0.0
         self._is_paused = False
+        self._is_capturing = False
         self._current_rms = 0.0
+        self._input_device_index: Optional[int] = input_device_index
         self._capture_lock = threading.Lock()
+
+    def set_input_device(self, device_index: Optional[int]) -> None:
+        with self._lock:
+            self._input_device_index = device_index
+
+    def get_input_device(self) -> Optional[int]:
+        with self._lock:
+            return self._input_device_index
+
+    def is_capturing(self) -> bool:
+        with self._lock:
+            return self._is_capturing
+
+    @staticmethod
+    def list_input_devices() -> List[Dict[str, object]]:
+        """Enumerate available microphone input devices via sounddevice."""
+        devices: List[Dict[str, object]] = []
+        try:
+            import sounddevice as sd
+
+            for idx, info in enumerate(sd.query_devices()):
+                if int(info.get("max_input_channels", 0)) > 0:
+                    devices.append(
+                        {
+                            "index": idx,
+                            "name": str(info.get("name", f"Input {idx}")),
+                            "sample_rate": float(info.get("default_samplerate", 16000.0)),
+                        }
+                    )
+        except Exception as exc:
+            logger.debug("Input device enumeration failed: %s", exc)
+        return devices
 
     def set_speaking(self, speaking: bool) -> None:
         with self._lock:
@@ -68,7 +104,10 @@ class AudioManager:
         try:
             import sounddevice as sd
 
-            info = sd.query_devices(kind="input")
+            dev_idx = self.get_input_device()
+            info = sd.query_devices(device=dev_idx, kind="input") if dev_idx is None else sd.query_devices(device=dev_idx)
+            if int(info.get("max_input_channels", 0)) <= 0:
+                return False, "Selected audio device has no input channels."
             name = str(info.get("name", "Default Microphone"))
             return True, name
         except Exception as exc:
@@ -83,16 +122,17 @@ class AudioManager:
                 is_paused=self._is_paused,
                 is_speaking=self._is_speaking,
                 current_rms=self._current_rms,
+                device_index=self._input_device_index,
             )
 
     def capture_command_pcm(
         self,
-        max_duration_sec: float = 8.0,
-        silence_duration_sec: float = 0.95,
-        speech_threshold: float = 0.015,
+        max_duration_sec: float = 10.0,
+        silence_duration_sec: float = 1.35,
+        speech_threshold: float = 0.014,
         on_rms: Optional[Callable[[float], None]] = None,
     ) -> Optional[bytes]:
-        """Record 16kHz mono PCM16 speech using sounddevice with simple energy endpointing."""
+        """Record 16kHz mono PCM16 speech with adaptive ambient noise floor and pre-roll buffer."""
         try:
             import numpy as np
             import sounddevice as sd
@@ -105,10 +145,16 @@ class AudioManager:
             return None
 
         frames: List[bytes] = []
+        preroll: deque[bytes] = deque(maxlen=4)  # ~250ms lead-in so first syllables aren't clipped
+        noise_samples: List[float] = []
         block_size = 1024
         started_speech = False
         last_voice_time = time.monotonic()
         start_time = time.monotonic()
+        dev_idx = self.get_input_device()
+
+        with self._lock:
+            self._is_capturing = True
 
         try:
             with sd.InputStream(
@@ -116,7 +162,9 @@ class AudioManager:
                 channels=self.CHANNELS,
                 dtype="int16",
                 blocksize=block_size,
+                device=dev_idx,
             ) as stream:
+                dynamic_threshold = speech_threshold
                 while (time.monotonic() - start_time) < max_duration_sec:
                     data, _overflow = stream.read(block_size)
                     pcm = data.reshape(-1)
@@ -127,17 +175,34 @@ class AudioManager:
                     if on_rms:
                         on_rms(visual_rms)
 
-                    frames.append(pcm.tobytes())
+                    # Calibrate ambient noise floor over the initial ~190ms
+                    if len(noise_samples) < 3 and not started_speech:
+                        noise_samples.append(rms)
+                        preroll.append(pcm.tobytes())
+                        if len(noise_samples) == 3:
+                            floor = float(np.median(noise_samples))
+                            dynamic_threshold = max(speech_threshold, min(0.11, floor * 2.2 + 0.005))
+                        continue
 
-                    if rms >= speech_threshold:
-                        started_speech = True
-                        last_voice_time = time.monotonic()
-                    elif started_speech and (time.monotonic() - last_voice_time) >= silence_duration_sec:
-                        break
+                    raw_bytes = pcm.tobytes()
+                    if not started_speech:
+                        preroll.append(raw_bytes)
+                        if rms >= dynamic_threshold:
+                            started_speech = True
+                            frames.extend(preroll)
+                            last_voice_time = time.monotonic()
+                    else:
+                        frames.append(raw_bytes)
+                        if rms >= dynamic_threshold * 0.85:
+                            last_voice_time = time.monotonic()
+                        elif (time.monotonic() - last_voice_time) >= silence_duration_sec:
+                            break
         except Exception as exc:
             logger.warning("Command audio capture failed: %s", exc)
             return None
         finally:
+            with self._lock:
+                self._is_capturing = False
             self.set_rms(0.0)
             if on_rms:
                 on_rms(0.0)

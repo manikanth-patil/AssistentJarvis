@@ -12,7 +12,8 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Callable, List, Optional
+import re
+from typing import Callable, List, Optional, Tuple
 
 from ai.gemini_client import GeminiClient
 from core.prompt_guard import wrap_untrusted_content
@@ -136,11 +137,15 @@ class BrowserController:
         opener=None,
         ip_resolver: Optional[Callable[[str], List[str]]] = None,
         security_monitor: Optional[SecurityMonitor] = None,
+        search_fetcher: Optional[Callable[[str], str]] = None,
     ) -> None:
         self._gemini = gemini_client
         self._opener = opener or webbrowser.open
         self._ip_resolver = ip_resolver
         self._monitor = security_monitor
+        self._search_fetcher = search_fetcher
+        self.last_results: List[Tuple[str, str]] = []
+        self.last_url: str = ""
 
     def open_website(self, url_or_domain: str) -> BrowserActionResult:
         """Open a validated HTTP/HTTPS website URL in the user's default browser."""
@@ -152,27 +157,81 @@ class BrowserController:
         try:
             opened = bool(self._opener(normalized))
             if opened:
+                self.last_url = normalized
                 return BrowserActionResult(True, f"Opening {normalized}.", url=normalized)
             return BrowserActionResult(False, f"Browser did not confirm opening {normalized}.", url=normalized)
         except Exception as exc:
             return BrowserActionResult(False, f"Could not open {normalized}: {exc}")
 
     def search_google(self, query: str) -> BrowserActionResult:
-        """Open a Google search tab for the given query."""
+        """Open a Google search tab and populate conversational last_results for follow-up navigation."""
         cleaned = query.strip()
         if not cleaned:
             return BrowserActionResult(False, "Specify what you want to search for.")
         encoded = urllib.parse.quote_plus(cleaned)
         url = f"https://www.google.com/search?q={encoded}"
+        self.last_url = url
+        self.last_results = self._fetch_public_search_links(cleaned)
         try:
             self._opener(url)
+            if self.last_results:
+                top_lines = "\n".join(f"{idx}. {title} ({u})" for idx, (title, u) in enumerate(self.last_results[:3], start=1))
+                return BrowserActionResult(True, f"Searching for '{cleaned}'. Top results:\n{top_lines}", url=url)
             return BrowserActionResult(True, f"Searching Google for '{cleaned}'.", url=url)
         except Exception as exc:
             return BrowserActionResult(False, f"Could not open Google search: {exc}")
 
-    def fetch_and_summarize(self, url: str) -> BrowserActionResult:
+    def open_search_result(self, one_based_index: int) -> BrowserActionResult:
+        """Open Nth result from the most recent search cleanly (e.g., 'open the second result')."""
+        if not self.last_results:
+            return BrowserActionResult(False, "No recent search results are cached. Search for a topic first.")
+        idx = int(one_based_index) - 1
+        if idx < 0 or idx >= len(self.last_results):
+            return BrowserActionResult(False, f"Only {len(self.last_results)} search result(s) available.")
+        title, target_url = self.last_results[idx]
+        res = self.open_website(target_url)
+        if res.ok:
+            return BrowserActionResult(True, f"Opened result #{idx + 1}: {title} ({target_url}).", url=target_url)
+        return res
+
+    def _fetch_public_search_links(self, query: str) -> List[Tuple[str, str]]:
+        """Best-effort fetch of public DuckDuckGo HTML links for conversational 'open Nth result' support."""
+        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(query)}"
+        html_text = ""
+        try:
+            if self._search_fetcher is not None:
+                html_text = self._search_fetcher(ddg_url)
+            else:
+                ok, norm, _ = validate_public_http_url(ddg_url, allow_localhost_open=False, ip_resolver=self._ip_resolver)
+                if not ok:
+                    return []
+                req = urllib.request.Request(norm, headers={"User-Agent": "Mozilla/5.0 JarvisDesktop/1.0"})
+                with urllib.request.urlopen(req, timeout=8, context=_strict_tls_context()) as resp:
+                    html_text = resp.read(160_000).decode("utf-8", errors="replace")
+        except Exception:
+            return []
+
+        results: List[Tuple[str, str]] = []
+        for match in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html_text, flags=re.IGNORECASE | re.DOTALL):
+            href = match.group(1)
+            if "uddg=" in href:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                if "uddg" in qs and qs["uddg"]:
+                    href = qs["uddg"][0]
+            title = re.sub(r"<[^>]+>", "", match.group(2)).strip()
+            ok, norm_link, _ = validate_public_http_url(href, allow_localhost_open=False, ip_resolver=self._ip_resolver)
+            if ok and title:
+                results.append((title, norm_link))
+            if len(results) >= 8:
+                break
+        return results
+
+    def fetch_and_summarize(self, url: str = "") -> BrowserActionResult:
         """Fetch public HTML text with SSRF/TLS enforcement and untrusted-data prompt isolation."""
-        ok, normalized, err = validate_public_http_url(url, allow_localhost_open=False, ip_resolver=self._ip_resolver)
+        target_url = url.strip() or self.last_url
+        if not target_url:
+            return BrowserActionResult(False, "Specify a webpage URL or open a page first.")
+        ok, normalized, err = validate_public_http_url(target_url, allow_localhost_open=False, ip_resolver=self._ip_resolver)
         if not ok:
             if self._monitor:
                 self._monitor.record("SSRF_BLOCKED", f"Blocked webpage fetch: {err}", severity="WARNING")

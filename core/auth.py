@@ -53,12 +53,14 @@ class PinAuthManager:
         windows_hello_enabled: bool = True,
         time_fn: Callable[[], float] = time.monotonic,
         hello_verifier: Optional[Callable[[str], tuple[bool, str]]] = None,
+        persist_session: bool = True,
     ) -> None:
         self._auth_file = Path(auth_file)
         self._auth_file.parent.mkdir(parents=True, exist_ok=True)
         self._monitor = security_monitor
         self.reauth_ttl_seconds = max(0, int(reauth_ttl_seconds))
         self.windows_hello_enabled = bool(windows_hello_enabled)
+        self.persist_session = bool(persist_session)
         self._time = time_fn
         self._hello_verifier = hello_verifier
 
@@ -315,8 +317,16 @@ class PinAuthManager:
             "Voice recognition is not trusted for authentication. Please enter your PIN or verify with Windows Hello.",
         )
 
+    def ensure_session_authenticated(self, reason: str = "Start JARVIS authenticated session") -> AuthResult:
+        """Authenticate once per application session (stays active across minimize/tray restore)."""
+        if not self.is_pin_configured():
+            return AuthResult(False, "unconfigured", "Application PIN is not configured yet.")
+        if self.is_session_unlocked():
+            return AuthResult(True, "active_session", "Authenticated session is active.")
+        return self.require_authentication(reason=reason, force_fresh=False, allow_windows_hello=True)
+
     def require_authentication(self, reason: str, force_fresh: bool = True, allow_windows_hello: bool = True) -> AuthResult:
-        """Enforce PIN (or optional Windows Hello) before restricted or dangerous actions."""
+        """Enforce PIN (or optional Windows Hello) once per session, or freshly for protected security changes."""
         if not self.is_pin_configured():
             if self._monitor:
                 self._monitor.record("AUTH_FAILURE", f"Blocked '{reason}': PIN not configured.", severity="WARNING")
@@ -326,8 +336,11 @@ class PinAuthManager:
                 "Application PIN must be configured in Settings before running sensitive operations.",
             )
 
-        if not force_fresh and self.has_recent_reauth():
-            return AuthResult(True, "cached_session", "Session recently authenticated.")
+        if not force_fresh:
+            if self.persist_session and self.is_session_unlocked():
+                return AuthResult(True, "active_session", "Authenticated session is active.")
+            if self.has_recent_reauth():
+                return AuthResult(True, "cached_session", "Session recently authenticated.")
 
         rem = self.lockout_remaining_seconds()
         if rem > 0:

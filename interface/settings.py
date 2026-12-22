@@ -1,4 +1,4 @@
-"""Settings dialog for API key security, PIN auth, approved folders, voice setup, and audit logs."""
+"""Tabbed neon Settings & Security Control Center for JARVIS Desktop."""
 
 from __future__ import annotations
 
@@ -20,66 +20,50 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSlider,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from core.assistant import JarvisAssistant
-from interface.theme import THEME, detect_windows_reduce_motion
+from interface.theme import (
+    THEME,
+    detect_windows_reduce_motion,
+    hud_button_qss,
+    hud_dialog_qss,
+    hud_tabs_qss,
+)
 
 
 class SettingsDialog(QDialog):
-    """Modal configuration and security center for JARVIS Desktop."""
+    """Tabbed configuration, security, memory, and audit center for JARVIS Desktop."""
 
     def __init__(self, assistant: JarvisAssistant, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._assistant = assistant
-        self.setWindowTitle("JARVIS Configuration, Security & Memory")
-        self.resize(680, 760)
-        self.setStyleSheet(
-            f"""
-            QDialog {{ background-color: {THEME.bg_void}; color: {THEME.text_primary}; font-family: 'Segoe UI'; }}
-            QGroupBox {{
-                border: 1px solid {THEME.border_subtle};
-                border-radius: 8px;
-                margin-top: 12px;
-                padding: 10px;
-                color: {THEME.cyan};
-                font-weight: bold;
-            }}
-            QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; }}
-            QLineEdit, QComboBox, QListWidget {{
-                background-color: {THEME.bg_input};
-                color: {THEME.text_primary};
-                border: 1px solid {THEME.border_subtle};
-                border-radius: 5px;
-                padding: 6px;
-            }}
-            QPushButton {{
-                background-color: {THEME.bg_button};
-                color: {THEME.text_primary};
-                border: 1px solid {THEME.cyan};
-                border-radius: 5px;
-                padding: 6px 12px;
-            }}
-            QPushButton:hover {{ background-color: {THEME.cyan}; color: {THEME.bg_void}; }}
-            """
-        )
+        self.setWindowTitle("J.A.R.V.I.S. // Configuration, Security & Memory")
+        self.resize(700, 560)
+        self.setStyleSheet(hud_dialog_qss() + hud_tabs_qss())
 
         outer = QVBoxLayout(self)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        content = QWidget()
-        root = QVBoxLayout(content)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
+
+        tabs = QTabWidget()
         settings = self._assistant.settings
 
-        # 1. Authentication & Security Controls
-        sec_group = QGroupBox("Security, PIN Authentication & Windows Hello")
+        # TAB 1: Security & PIN
+        sec_tab = QWidget()
+        sec_tab_lay = QVBoxLayout(sec_tab)
+        sec_group = QGroupBox("Authentication, Application PIN & Windows Hello")
         sec_form = QFormLayout(sec_group)
 
-        pin_status_text = "Configured (salted scrypt hash)" if self._assistant.auth.is_pin_configured() else "Not configured (Required for restricted/dangerous tools)"
+        pin_status_text = (
+            "Configured (salted scrypt hash)"
+            if self._assistant.auth.is_pin_configured()
+            else "Not configured (Required for restricted/dangerous tools)"
+        )
         self._pin_status = QLabel(pin_status_text)
         sec_form.addRow("PIN Status:", self._pin_status)
 
@@ -102,48 +86,77 @@ class SettingsDialog(QDialog):
         self._hello_check.setChecked(settings.windows_hello_enabled)
         sec_form.addRow(self._hello_check)
 
-        self._req_pin_check = QCheckBox("Require active PIN session for restricted actions")
+        self._req_pin_check = QCheckBox("Require once-per-session PIN unlock for desktop operations")
         self._req_pin_check.setChecked(settings.require_pin_for_restricted)
         sec_form.addRow(self._req_pin_check)
 
         reset_note = QLabel("To reset a forgotten PIN, close JARVIS and delete data\\auth_pin.json.")
         reset_note.setStyleSheet(f"color: {THEME.text_muted}; font-size: 11px;")
         sec_form.addRow("PIN Recovery:", reset_note)
-        root.addWidget(sec_group)
+        sec_tab_lay.addWidget(sec_group)
+        sec_tab_lay.addStretch(1)
+        tabs.addTab(sec_tab, "Security & PIN")
 
-        # 2. Gemini API & Security (Windows DPAPI)
-        ai_group = QGroupBox("Gemini AI Brain (DPAPI Encrypted Key)")
+        # TAB 2: AI Brain
+        ai_tab = QWidget()
+        ai_tab_lay = QVBoxLayout(ai_tab)
+        ai_group = QGroupBox("Google Gemini HTTPS Integration (Windows DPAPI Encrypted)")
         ai_form = QFormLayout(ai_group)
 
-        self._api_status = QLabel("Configured (encrypted via Windows DPAPI)" if self._assistant.config.has_api_key() else "Not set")
+        self._api_status = QLabel(
+            "Configured (encrypted via Windows DPAPI)" if self._assistant.config.has_api_key() else "Not set"
+        )
         ai_form.addRow("Key Status:", self._api_status)
 
         key_row = QHBoxLayout()
         self._api_key_input = QLineEdit()
         self._api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._api_key_input.setPlaceholderText("Enter new Gemini API key (leave blank to keep existing)")
+        self._api_key_input.setPlaceholderText("Paste Gemini API key (leave blank to keep existing)")
         key_row.addWidget(self._api_key_input, 1)
 
+        test_key_btn = QPushButton("Test Key")
+        test_key_btn.clicked.connect(self._test_api_key)
+        key_row.addWidget(test_key_btn)
+
         remove_key_btn = QPushButton("Remove Key")
+        remove_key_btn.setStyleSheet(hud_button_qss(THEME.bg_danger, THEME.red))
         remove_key_btn.clicked.connect(self._remove_api_key)
         key_row.addWidget(remove_key_btn)
         ai_form.addRow("Gemini API Key:", key_row)
 
         self._model_combo = QComboBox()
         self._model_combo.setEditable(True)
-        for model_name in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"):
+        for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-pro"):
             self._model_combo.addItem(model_name)
         self._model_combo.setCurrentText(settings.gemini_model)
         ai_form.addRow("Gemini Model:", self._model_combo)
-        root.addWidget(ai_group)
 
-        # 3. Voice & Wake Word Configuration
-        voice_group = QGroupBox("Voice, Wake Word & Audio")
+        ai_hint = QLabel("Keys are encrypted via Windows DPAPI for your user account and never logged or committed.")
+        ai_hint.setWordWrap(True)
+        ai_hint.setStyleSheet(f"color: {THEME.text_muted}; font-size: 11px;")
+        ai_form.addRow("", ai_hint)
+        ai_tab_lay.addWidget(ai_group)
+        ai_tab_lay.addStretch(1)
+        tabs.addTab(ai_tab, "AI Brain")
+
+        # TAB 3: Voice & Audio
+        voice_tab = QWidget()
+        voice_tab_lay = QVBoxLayout(voice_tab)
+        voice_group = QGroupBox("Wake Word, Offline STT & Text-to-Speech")
         voice_form = QFormLayout(voice_group)
 
         self._wake_check = QCheckBox("Enable continuous 'Jarvis' wake-word detection")
         self._wake_check.setChecked(settings.wake_word_enabled)
         voice_form.addRow(self._wake_check)
+
+        self._mic_combo = QComboBox()
+        self._mic_combo.addItem("System Default Microphone", None)
+        for dev in self._assistant.audio.list_input_devices():
+            self._mic_combo.addItem(f"{dev['index']}: {dev['name']}", dev["index"])
+        mic_idx = self._mic_combo.findData(settings.mic_device_index)
+        if mic_idx >= 0:
+            self._mic_combo.setCurrentIndex(mic_idx)
+        voice_form.addRow("Microphone Device:", self._mic_combo)
 
         self._voice_combo = QComboBox()
         self._voice_combo.addItem("System Default", "")
@@ -177,10 +190,91 @@ class SettingsDialog(QDialog):
         test_voice_btn = QPushButton("Preview Voice")
         test_voice_btn.clicked.connect(self._preview_voice)
         voice_form.addRow("", test_voice_btn)
-        root.addWidget(voice_group)
+        voice_tab_lay.addWidget(voice_group)
+        voice_tab_lay.addStretch(1)
+        tabs.addTab(voice_tab, "Voice & Audio")
 
-        # 4. Approved Folders, Projects & Background Startup
-        sys_group = QGroupBox("Approved File Roots, Projects & Background Behavior")
+        # TAB 4: Camera & Hand Gestures (Local Processing Only)
+        cam_tab = QWidget()
+        cam_tab_lay = QVBoxLayout(cam_tab)
+        cam_group = QGroupBox("Local Camera & Hand Gesture Control (Never Recorded / Never Uploaded)")
+        cam_form = QFormLayout(cam_group)
+
+        self._cam_combo = QComboBox()
+        self._cam_combo.addItem("System Default Camera", "")
+        for cam in self._assistant.gesture.camera.list_cameras():
+            label = f"{cam.name} [{cam.backend}]"
+            self._cam_combo.addItem(label, cam.device_id)
+        if settings.camera_id:
+            idx = self._cam_combo.findData(settings.camera_id)
+            if idx >= 0:
+                self._cam_combo.setCurrentIndex(idx)
+        cam_form.addRow("Camera Device:", self._cam_combo)
+
+        self._gesture_profile_combo = QComboBox()
+        self._gesture_profile_combo.addItems(["default", "media", "presentation"])
+        self._gesture_profile_combo.setCurrentText(settings.gesture_profile or "default")
+        cam_form.addRow("Gesture Mode Profile:", self._gesture_profile_combo)
+
+        self._vmouse_check = QCheckBox("Enable camera virtual mouse when gesture mode starts")
+        self._vmouse_check.setChecked(settings.virtual_mouse_enabled)
+        cam_form.addRow(self._vmouse_check)
+
+        self._raise_hold_check = QCheckBox("Require holding raised hand for 2.0s before arming gestures")
+        self._raise_hold_check.setChecked(settings.gesture_require_raise_hold)
+        cam_form.addRow(self._raise_hold_check)
+
+        self._mirror_check = QCheckBox("Mirror camera X-axis (natural pointer movement)")
+        self._mirror_check.setChecked(settings.gesture_mirror_x)
+        cam_form.addRow(self._mirror_check)
+
+        sens_row = QHBoxLayout()
+        self._sens_slider = QSlider(Qt.Orientation.Horizontal)
+        self._sens_slider.setRange(50, 300)
+        self._sens_slider.setValue(int(round(settings.mouse_sensitivity * 100)))
+        self._sens_label = QLabel(f"{settings.mouse_sensitivity:.2f}x")
+        self._sens_slider.valueChanged.connect(lambda v: self._sens_label.setText(f"{v / 100.0:.2f}x"))
+        sens_row.addWidget(self._sens_slider, 1)
+        sens_row.addWidget(self._sens_label)
+        cam_form.addRow("Cursor Sensitivity:", sens_row)
+
+        smooth_row = QHBoxLayout()
+        self._smooth_slider = QSlider(Qt.Orientation.Horizontal)
+        self._smooth_slider.setRange(20, 90)
+        self._smooth_slider.setValue(int(round(settings.mouse_smoothing * 100)))
+        self._smooth_label = QLabel(f"{int(round(settings.mouse_smoothing * 100))}%")
+        self._smooth_slider.valueChanged.connect(lambda v: self._smooth_label.setText(f"{v}%"))
+        smooth_row.addWidget(self._smooth_slider, 1)
+        smooth_row.addWidget(self._smooth_label)
+        cam_form.addRow("Cursor Smoothing:", smooth_row)
+
+        conf_row = QHBoxLayout()
+        self._conf_slider = QSlider(Qt.Orientation.Horizontal)
+        self._conf_slider.setRange(55, 95)
+        self._conf_slider.setValue(int(round(settings.gesture_min_confidence * 100)))
+        self._conf_label = QLabel(f"{int(round(settings.gesture_min_confidence * 100))}%")
+        self._conf_slider.valueChanged.connect(lambda v: self._conf_label.setText(f"{v}%"))
+        conf_row.addWidget(self._conf_slider, 1)
+        conf_row.addWidget(self._conf_label)
+        cam_form.addRow("Min Gesture Confidence:", conf_row)
+
+        mapping_info = QLabel(
+            "Default Gestures: Open Palm -> Pause | Closed Fist -> Stop Task | Thumb Up/Down -> Confirm/Cancel | "
+            "Index -> Move Cursor | Pinch -> Click/Drag | Two Fingers -> Scroll | Three Fingers -> Desktop | "
+            "Swipe Left/Right -> Prev/Next Media or Slide | Raised Hand (2s) -> Arm Gestures"
+        )
+        mapping_info.setWordWrap(True)
+        mapping_info.setStyleSheet(f"color: {THEME.text_muted}; font-size: 11px;")
+        cam_form.addRow("Mappings:", mapping_info)
+
+        cam_tab_lay.addWidget(cam_group)
+        cam_tab_lay.addStretch(1)
+        tabs.addTab(cam_tab, "Camera & Gestures")
+
+        # TAB 4: Files & Performance
+        sys_tab = QWidget()
+        sys_tab_lay = QVBoxLayout(sys_tab)
+        sys_group = QGroupBox("Approved File Roots, Projects & HUD Performance")
         sys_layout = QVBoxLayout(sys_group)
 
         app_row = QHBoxLayout()
@@ -194,14 +288,14 @@ class SettingsDialog(QDialog):
 
         proj_row = QHBoxLayout()
         self._projects_input = QLineEdit("; ".join(settings.project_directories))
-        self._projects_input.setPlaceholderText("Project directories separated by ; (must be inside approved directories)")
+        self._projects_input.setPlaceholderText("Project directories separated by ;")
         proj_row.addWidget(self._projects_input, 1)
         add_dir_btn = QPushButton("Add Project Root")
         add_dir_btn.clicked.connect(self._browse_project_dir)
         proj_row.addWidget(add_dir_btn)
         sys_layout.addLayout(proj_row)
 
-        self._tray_check = QCheckBox("Minimize to system tray when closing window")
+        self._tray_check = QCheckBox("Run in background system tray when closing window")
         self._tray_check.setChecked(settings.minimize_to_tray)
         sys_layout.addWidget(self._tray_check)
 
@@ -220,17 +314,22 @@ class SettingsDialog(QDialog):
         self._reduce_motion_check.setChecked(rm)
         perf_row.addWidget(self._reduce_motion_check)
         sys_layout.addLayout(perf_row)
-        root.addWidget(sys_group)
+        sys_tab_lay.addWidget(sys_group)
+        sys_tab_lay.addStretch(1)
+        tabs.addTab(sys_tab, "Files & HUD")
 
-        # 5. Long-Term Memory Management
+        # TAB 5: Memory & Security Audit
+        data_tab = QWidget()
+        data_tab_lay = QVBoxLayout(data_tab)
+
         mem_group = QGroupBox("Stored SQLite Memories (Inspect / Delete)")
         mem_layout = QVBoxLayout(mem_group)
         self._memory_list = QListWidget()
         self._refresh_memory_list()
         mem_layout.addWidget(self._memory_list)
-
         mem_btns = QHBoxLayout()
         del_mem_btn = QPushButton("Delete Selected Memory")
+        del_mem_btn.setStyleSheet(hud_button_qss(THEME.bg_danger, THEME.red))
         del_mem_btn.clicked.connect(self._delete_selected_memory)
         refresh_mem_btn = QPushButton("Refresh")
         refresh_mem_btn.clicked.connect(self._refresh_memory_list)
@@ -238,22 +337,22 @@ class SettingsDialog(QDialog):
         mem_btns.addWidget(refresh_mem_btn)
         mem_btns.addStretch(1)
         mem_layout.addLayout(mem_btns)
-        root.addWidget(mem_group)
+        data_tab_lay.addWidget(mem_group, 1)
 
-        # 6. Recent Security Event Log
         audit_group = QGroupBox("Security Audit Events (Latest 25)")
         audit_layout = QVBoxLayout(audit_group)
         self._audit_list = QListWidget()
         self._refresh_audit_list()
         audit_layout.addWidget(self._audit_list)
-        root.addWidget(audit_group)
+        data_tab_lay.addWidget(audit_group, 1)
+        tabs.addTab(data_tab, "Memory & Audit")
 
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
+        outer.addWidget(tabs, 1)
 
         actions = QHBoxLayout()
         actions.addStretch(1)
         cancel_btn = QPushButton("Cancel")
+        cancel_btn.setStyleSheet(hud_button_qss(THEME.bg_panel_elevated, THEME.amber))
         cancel_btn.clicked.connect(self.reject)
         save_btn = QPushButton("Save Settings")
         save_btn.clicked.connect(self._save_and_close)
@@ -274,6 +373,30 @@ class SettingsDialog(QDialog):
         else:
             QMessageBox.warning(self, "PIN Error", msg)
         self._refresh_audit_list()
+
+    def _test_api_key(self) -> None:
+        candidate = self._api_key_input.text().strip() or (self._assistant.config.get_api_key() or "")
+        if not candidate:
+            QMessageBox.warning(self, "Gemini Test", "Enter or save a Gemini API key first.")
+            return
+        model = self._model_combo.currentText().strip() or "gemini-3.5-flash-lite"
+        prev_model = self._assistant.gemini.model
+        self._assistant.gemini.model = model
+        try:
+            resp = self._assistant.gemini.generate(
+                prompt="Reply with exactly: ONLINE",
+                system_instruction="Respond concisely.",
+                max_output_tokens=64,
+                api_key_override=candidate,
+            )
+        finally:
+            self._assistant.gemini.model = prev_model
+
+        if resp.ok:
+            self._api_status.setText(f"Verified ({model})")
+            QMessageBox.information(self, "Gemini Test Passed", f"Connected to {model}.\nReply: {resp.text[:160]}")
+        else:
+            QMessageBox.warning(self, "Gemini Test Failed", resp.error_message or "Connection failed.")
 
     def _remove_api_key(self) -> None:
         if self._assistant.auth.is_pin_configured():
@@ -351,8 +474,9 @@ class SettingsDialog(QDialog):
         startup_changed = self._startup_check.isChecked() != self._assistant.settings.start_with_windows
         updated = replace(
             self._assistant.settings,
-            gemini_model=self._model_combo.currentText().strip() or "gemini-2.5-flash",
+            gemini_model=self._model_combo.currentText().strip() or "gemini-3.5-flash-lite",
             wake_word_enabled=self._wake_check.isChecked(),
+            mic_device_index=self._mic_combo.currentData(),
             tts_voice=str(self._voice_combo.currentData() or ""),
             tts_rate=self._rate_slider.value(),
             tts_volume=self._vol_slider.value() / 100.0,
@@ -364,6 +488,14 @@ class SettingsDialog(QDialog):
             require_pin_for_restricted=self._req_pin_check.isChecked(),
             performance_mode=self._perf_combo.currentText(),
             reduce_motion=self._reduce_motion_check.isChecked(),
+            camera_id=str(self._cam_combo.currentData() or ""),
+            gesture_profile=self._gesture_profile_combo.currentText() or "default",
+            virtual_mouse_enabled=self._vmouse_check.isChecked(),
+            gesture_require_raise_hold=self._raise_hold_check.isChecked(),
+            gesture_mirror_x=self._mirror_check.isChecked(),
+            mouse_sensitivity=self._sens_slider.value() / 100.0,
+            mouse_smoothing=self._smooth_slider.value() / 100.0,
+            gesture_min_confidence=self._conf_slider.value() / 100.0,
         )
         note = self._assistant.reload_settings(updated, apply_startup=startup_changed)
         if note:

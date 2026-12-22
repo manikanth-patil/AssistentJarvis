@@ -17,16 +17,23 @@ from automation.files import FileManager
 from automation.windows_control import WindowsController
 from config.settings import ConfigManager, JarvisSettings
 from core.auth import AuthRequest, PinAuthManager
+from core.automation_engine import AutomationEngine
 from core.intent_parser import IntentParser, strip_wake_prefix
+from core.nexus_events import NexusEventBus
 from core.permissions import PermissionManager, PermissionRequest
+from core.proactive import ProactiveMonitor
 from core.security_monitor import SecurityMonitor
+from core.system_monitor import SystemMonitorService
 from core.task_planner import ExecutionOutcome, TaskPlanner
 from core.tool_manager import ToolManager
+from core.workflow_engine import WorkflowEngine
 from memory.memory_manager import MemoryManager
 from voice.audio_manager import AudioManager, AudioStatus
 from voice.speech_recognition import SpeechRecognizer
+from voice.system_audio import SystemAudioListener, SystemAudioStatus
 from voice.text_to_speech import TextToSpeechEngine
 from voice.wake_word import WakeWordEngine
+from vision.gesture_controller import GestureController, GestureControllerStatus
 
 logger = logging.getLogger("jarvis.core.assistant")
 
@@ -79,11 +86,15 @@ class JarvisAssistant:
         browser_controller: Optional[BrowserController] = None,
         security_monitor: Optional[SecurityMonitor] = None,
         auth_manager: Optional[PinAuthManager] = None,
+        system_audio_listener: Optional[SystemAudioListener] = None,
+        gesture_controller: Optional[GestureController] = None,
     ) -> None:
         self.config = config_manager or ConfigManager()
         self.settings: JarvisSettings = self.config.load_settings()
         self.memory = memory_manager or MemoryManager()
         self.security_monitor = security_monitor or SecurityMonitor()
+        self.event_bus = NexusEventBus()
+        self.system_monitor = SystemMonitorService()
         self.auth = auth_manager or PinAuthManager(
             security_monitor=self.security_monitor,
             reauth_ttl_seconds=self.settings.restricted_reauth_ttl_seconds,
@@ -103,7 +114,10 @@ class JarvisAssistant:
             model=self.settings.gemini_model,
         )
 
-        self.audio = audio_manager or AudioManager()
+        self.audio = audio_manager or AudioManager(input_device_index=self.settings.mic_device_index)
+        self.system_audio = system_audio_listener or SystemAudioListener(
+            max_buffer_seconds=float(self.settings.system_audio_buffer_seconds)
+        )
         self._startup_warnings: list[str] = []
 
         if tts_engine is not None:
@@ -131,11 +145,12 @@ class JarvisAssistant:
                     audio_manager=self.audio,
                     preferred_engine=self.settings.stt_engine,
                     whisper_model_size=self.settings.whisper_model_size,
+                    language=self.settings.speech_locale,
                 )
             except Exception as exc:
                 logger.warning("Speech recognition init degraded cleanly: %s", exc)
                 self._startup_warnings.append(f"STT unavailable: {exc}")
-                self.stt = SpeechRecognizer(audio_manager=self.audio, preferred_engine="windows_sapi")
+                self.stt = SpeechRecognizer(audio_manager=self.audio, preferred_engine="windows_sapi", language=self.settings.speech_locale)
 
         if wake_word_engine is not None:
             self.wake_word = wake_word_engine
@@ -174,6 +189,24 @@ class JarvisAssistant:
             gemini_client=self.gemini,
             security_monitor=self.security_monitor,
         )
+        self.automation = AutomationEngine(
+            windows=self.windows,
+            apps=self.apps,
+            dev_tools=self.dev_tools,
+            security_monitor=self.security_monitor,
+            on_reminder_fire=self._on_reminder_triggered,
+        )
+        self.automation.set_stop_system_audio_callback(self.system_audio.disable)
+        self.proactive = ProactiveMonitor(
+            memory=self.memory,
+            on_suggestion=self._on_proactive_suggestion,
+            enabled=self.settings.proactive_enabled,
+        )
+        self.proactive.start()
+        self.gesture = gesture_controller or GestureController(security_monitor=self.security_monitor)
+        self._apply_gesture_settings(self.settings)
+        self.gesture.set_action_dispatcher(self._dispatch_gesture_action)
+
         self.tools = ToolManager(
             permissions=self.permissions,
             apps=self.apps,
@@ -183,7 +216,17 @@ class JarvisAssistant:
             dev_tools=self.dev_tools,
             memory=self.memory,
             security_monitor=self.security_monitor,
+            automation_engine=self.automation,
+            event_bus=self.event_bus,
+            on_visibility_change=self._emit_visibility_change,
+            on_lock_session=self.auth.lock_session,
+            system_audio=self.system_audio,
+            gemini_client=self.gemini,
+            speech_recognizer=self.stt,
+            on_mic_pause=self.pause_listening,
+            gesture_controller=self.gesture,
         )
+        self.workflow_engine = WorkflowEngine(tool_manager=self.tools, event_bus=self.event_bus)
         self.planner = TaskPlanner(
             intent_parser=IntentParser(),
             tool_manager=self.tools,
@@ -192,6 +235,7 @@ class JarvisAssistant:
             conversation=self.conversation,
             user_title=self.settings.user_title,
             security_monitor=self.security_monitor,
+            event_bus=self.event_bus,
         )
 
         self._state = "IDLE"
@@ -200,6 +244,7 @@ class JarvisAssistant:
         self._message_listener: Optional[Callable[[str, str], None]] = None
         self._status_note_listener: Optional[Callable[[str], None]] = None
         self._rms_listener: Optional[Callable[[float], None]] = None
+        self._visibility_listener: Optional[Callable[[bool], None]] = None
 
     def _load_recent_history_into_buffer(self) -> None:
         for msg in self.memory.get_recent_messages(limit=16):
@@ -213,16 +258,31 @@ class JarvisAssistant:
         on_confirmer: Optional[Callable[[PermissionRequest], bool]] = None,
         on_rms: Optional[Callable[[float], None]] = None,
         on_auth_challenge: Optional[Callable[[AuthRequest], Optional[str]]] = None,
+        on_visibility_change: Optional[Callable[[bool], None]] = None,
+        on_gesture_status: Optional[Callable[[GestureControllerStatus], None]] = None,
     ) -> None:
-        """Attach UI observers, confirmation prompt, and PIN challenge handler."""
+        """Attach UI observers, confirmation prompt, visibility control, and PIN challenge handler."""
         self._state_listener = on_state
         self._message_listener = on_message
         self._status_note_listener = on_status_note
         self._rms_listener = on_rms
+        if on_visibility_change is not None:
+            self._visibility_listener = on_visibility_change
         if on_confirmer is not None:
             self.permissions.set_confirmer(on_confirmer)
         if on_auth_challenge is not None:
             self.auth.set_challenge_handler(on_auth_challenge)
+        if on_gesture_status is not None:
+            self.gesture.set_status_callback(on_gesture_status)
+
+    def _emit_visibility_change(self, show: bool) -> None:
+        if self._visibility_listener:
+            self._visibility_listener(show)
+
+    def authenticate_session_once(self, reason: str = "Unlock JARVIS Desktop session") -> tuple[bool, str]:
+        """Prompt for PIN once on startup/session begin without affecting subsequent normal commands."""
+        res = self.auth.ensure_session_authenticated(reason=reason)
+        return res.ok, res.message
 
     def _set_state(self, state: str) -> None:
         self._state = state
@@ -237,9 +297,51 @@ class JarvisAssistant:
         if self._status_note_listener:
             self._status_note_listener(text)
 
+    def _apply_gesture_settings(self, cfg: JarvisSettings) -> None:
+        if getattr(cfg, "camera_id", ""):
+            self.gesture.camera.select_camera(cfg.camera_id)
+        self.gesture.recognizer.calibration.min_confidence = float(getattr(cfg, "gesture_min_confidence", 0.72))
+        self.gesture.recognizer.calibration.mirror_x = bool(getattr(cfg, "gesture_mirror_x", True))
+        self.gesture.recognizer.calibration.require_activation_hold = bool(getattr(cfg, "gesture_require_raise_hold", True))
+        self.gesture.mouse.recalibrate(
+            sensitivity=float(getattr(cfg, "mouse_sensitivity", 1.25)),
+            smoothing=float(getattr(cfg, "mouse_smoothing", 0.65)),
+        )
+        self.gesture.set_profile(str(getattr(cfg, "gesture_profile", "default") or "default"))
+        if self.gesture.get_status().camera_active:
+            self.gesture.set_virtual_mouse_enabled(bool(getattr(cfg, "virtual_mouse_enabled", False)))
+
+    def _dispatch_gesture_action(self, action_key: str, _gesture_name: str) -> tuple[bool, str]:
+        """Execute gesture actions strictly through security-checked tools and session state."""
+        if self.security_monitor.is_emergency_stopped():
+            return False, "Blocked: Emergency stop active."
+        if action_key == "pause_interaction":
+            self.pause_listening(True)
+            self.event_bus.request_pause()
+            self._emit_status_note("Interaction paused by hand gesture")
+            return True, "Paused microphone and active automation."
+        if action_key == "stop_current_task":
+            self.event_bus.request_cancel()
+            self.tts.stop()
+            self._emit_status_note("Current task stopped by closed-fist gesture")
+            return True, "Stopped active task / speech."
+        if action_key == "previous_media":
+            res = self.tools.execute("media_control", {"action": "previous"}, instruction="Gesture: previous media")
+            return res.ok, res.message
+        if action_key == "next_media":
+            res = self.tools.execute("media_control", {"action": "next"}, instruction="Gesture: next media")
+            return res.ok, res.message
+        if action_key == "show_desktop":
+            res = self.tools.execute("show_desktop", {}, instruction="Gesture: show desktop")
+            return res.ok, res.message
+        return False, f"Unmapped gesture action '{action_key}'"
+
     def emergency_stop(self, reason: str = "User triggered Emergency Stop.") -> None:
-        """Immediately halt wake-word listening, mic capture, TTS output, and lock automation."""
+        """Immediately halt wake-word listening, mic capture, TTS output, camera gestures, timers, and lock automation."""
         self.security_monitor.trigger_emergency_stop(reason)
+        self.event_bus.request_cancel()
+        self.automation.cancel_all_reminders()
+        self.gesture.emergency_stop()
         self.wake_word.stop()
         self.audio.set_paused(True)
         self.tts.stop()
@@ -247,6 +349,12 @@ class JarvisAssistant:
         self._set_state("ERROR")
         self._emit_status_note("EMERGENCY STOP ENGAGED - Automation & Voice Halted")
         self._emit_message("assistant", "Emergency stop engaged. Voice listening and computer automation are halted.")
+
+    def _on_reminder_triggered(self, label: str) -> None:
+        note = f"Reminder, {self.settings.user_title}: {label}"
+        self._emit_message("assistant", note)
+        self._emit_status_note(f"Reminder: {label}")
+        self.tts.speak(note, on_done=lambda: self._set_state("IDLE"), interrupt=False)
 
     def reset_emergency_stop(self) -> tuple[bool, str]:
         """Clear emergency stop only after fresh authentication."""
@@ -323,7 +431,7 @@ class JarvisAssistant:
         if self._state == "SPEAKING":
             self._set_state("IDLE")
 
-    def process_user_text(self, text: str, speak_reply: bool = True) -> ExecutionOutcome:
+    def process_user_text(self, text: str, speak_reply: bool = True, from_voice: bool = False) -> ExecutionOutcome:
         """Handle a text command or transcribed voice query synchronously."""
         cleaned = text.strip()
         if not cleaned:
@@ -340,32 +448,52 @@ class JarvisAssistant:
             return ExecutionOutcome(reply=msg, ok=False)
 
         self._emit_message("user", cleaned)
-        self.conversation.add_turn("user", cleaned)
         self.memory.save_message("user", cleaned)
 
         self._set_state("THINKING")
-        outcome = self.planner.handle_instruction(cleaned)
-
-        self.conversation.add_turn("assistant", outcome.reply)
-        self.memory.save_message("assistant", outcome.reply)
-        self._emit_message("assistant", outcome.reply)
-
-        if speak_reply and outcome.reply:
-            self._set_state("SPEAKING")
-            self.tts.speak(
-                outcome.reply,
-                on_done=lambda: self._set_state("IDLE"),
-                interrupt=True,
+        self._emit_status_note("Processing request...")
+        try:
+            outcome = self.planner.handle_instruction(cleaned, from_voice=from_voice, on_state=self._set_state)
+        except Exception as exc:
+            logger.exception("Unhandled error processing user command: %s", cleaned[:120])
+            outcome = ExecutionOutcome(
+                reply=f"Error processing command ({type(exc).__name__}): {exc}",
+                ok=False,
             )
+
+        reply_text = outcome.reply.strip() if outcome.reply else "Done, sir."
+        self.conversation.add_turn("user", cleaned)
+        self.conversation.add_turn("assistant", reply_text)
+        self.memory.save_message("assistant", reply_text)
+        self._emit_message("assistant", reply_text)
+        self._emit_status_note("Ready" if outcome.ok else f"Error: {reply_text[:80]}")
+
+        if speak_reply and reply_text:
+            self._set_state("SPEAKING")
+            try:
+                self.tts.speak(
+                    reply_text,
+                    on_done=lambda: self._set_state("IDLE" if outcome.ok else "ERROR"),
+                    interrupt=True,
+                )
+            except Exception as exc:
+                logger.exception("TTS playback failed after command")
+                self._set_state("IDLE" if outcome.ok else "ERROR")
         else:
             self._set_state("IDLE" if outcome.ok else "ERROR")
         return outcome
 
+    def _on_proactive_suggestion(self, suggestion: str) -> None:
+        self._emit_status_note(suggestion)
+        self._emit_message("assistant", suggestion)
+
     def trigger_manual_listen(self) -> None:
-        """Capture one spoken command from the microphone on demand and process it."""
+        """Capture one spoken command on demand, immediately interrupting TTS playback if active."""
         if self.security_monitor.is_emergency_stopped():
             self._emit_status_note("Emergency stop is active. Reset it first.")
             return
+        if self._state == "SPEAKING" or self.audio.is_speaking_or_cooling_down(0.4):
+            self.tts.stop()
         threading.Thread(target=self._listen_and_respond_flow, args=(False,), daemon=True).start()
 
     def _on_wake_word_detected(self, phrase: str) -> None:
@@ -383,19 +511,32 @@ class JarvisAssistant:
             if from_wake_word:
                 ack_done = threading.Event()
                 self._set_state("SPEAKING")
-                self._emit_message("assistant", f"Yes, {self.settings.user_title}?")
-                self.tts.speak(f"Yes, {self.settings.user_title}?", on_done=ack_done.set, interrupt=True)
+                wake_ack = "Yes, how can I help?"
+                self._emit_message("assistant", wake_ack)
+                self.tts.speak(wake_ack, on_done=ack_done.set, interrupt=True)
                 ack_done.wait(timeout=3.5)
 
             self._set_state("LISTENING")
+            self._emit_status_note("Listening for command…")
             stt_res = self.stt.listen_and_transcribe(max_duration_sec=8.0, on_rms=self._rms_listener)
             if not stt_res.ok or not stt_res.text:
-                msg = stt_res.error or "I didn't catch that, sir."
+                msg = stt_res.error or "I didn't catch that. Please try speaking again."
                 self._emit_status_note(msg)
-                self._set_state("IDLE")
+                if not from_wake_word:
+                    self._emit_message("assistant", msg)
+                    self._set_state("SPEAKING")
+                    self.tts.speak(msg, on_done=lambda: self._set_state("IDLE"), interrupt=True)
+                else:
+                    self._set_state("IDLE")
                 return
 
-            self.process_user_text(stt_res.text, speak_reply=True)
+            self._emit_status_note(f"Heard: “{stt_res.text}”")
+            self.process_user_text(stt_res.text, speak_reply=True, from_voice=True)
+        except Exception as exc:
+            logger.exception("Voice listen/respond cycle failed")
+            self._emit_status_note(f"Voice error ({type(exc).__name__}): {exc}")
+            self._emit_message("assistant", f"Voice pipeline error ({type(exc).__name__}): {exc}")
+            self._set_state("IDLE")
         finally:
             self._busy_lock.release()
 
@@ -428,8 +569,10 @@ class JarvisAssistant:
             volume=updated.tts_volume,
             piper_model_path=updated.piper_model_path,
         )
+        self.audio.set_input_device(updated.mic_device_index)
         self.stt.preferred_engine = updated.stt_engine
         self.stt.whisper_model_size = updated.whisper_model_size
+        self._apply_gesture_settings(updated)
 
         if updated.wake_word_enabled and not self.audio.is_paused() and not self.security_monitor.is_emergency_stopped():
             self.wake_word.start()
@@ -445,7 +588,15 @@ class JarvisAssistant:
     def get_audio_status(self) -> AudioStatus:
         return self.audio.get_status()
 
+    def get_system_audio_status(self) -> SystemAudioStatus:
+        return self.system_audio.get_status()
+
     def shutdown(self) -> None:
-        """Cleanly stop wake-word listener and speech synthesizer threads."""
+        """Cleanly cancel active tasks/reminders and stop proactive, camera, system-audio, wake-word, and TTS threads."""
+        self.event_bus.request_cancel()
+        self.proactive.stop()
+        self.automation.cancel_all_reminders()
+        self.gesture.stop()
+        self.system_audio.disable()
         self.wake_word.stop()
         self.tts.shutdown()

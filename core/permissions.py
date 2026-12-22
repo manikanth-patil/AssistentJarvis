@@ -15,12 +15,14 @@ logger = logging.getLogger("jarvis.core.permissions")
 
 
 class PermissionLevel(str, Enum):
-    """Three-tier command risk model plus hard-blocked security boundary."""
+    """Command risk tiers plus hard-blocked security policy boundary."""
 
     SAFE = "safe"
+    NORMAL = "normal"
     RESTRICTED = "restricted"
     DANGEROUS = "dangerous"
-    CONFIRM_REQUIRED = "dangerous"  # Backwards-compatible alias for dangerous/confirm-gated ops
+    CONFIRM_REQUIRED = "dangerous"  # Alias for destructive / confirm-gated ops
+    PROTECTED = "protected"         # Security/auth changes requiring fresh PIN
     BLOCKED = "blocked"
 
 
@@ -74,7 +76,7 @@ _RESTRICTED_KEYWORDS = (
 
 
 class PermissionManager:
-    """Evaluate 3-tier tool risk, enforce authentication, and obtain explicit confirmation."""
+    """Evaluate tool risk tiers using session-scoped PIN auth and explicit destructive confirmations."""
 
     def __init__(
         self,
@@ -82,11 +84,13 @@ class PermissionManager:
         auth_manager: Optional[PinAuthManager] = None,
         security_monitor: Optional[SecurityMonitor] = None,
         require_auth_for_restricted: bool = True,
+        require_fresh_auth_for_dangerous: bool = True,
     ) -> None:
         self._confirmer = confirmer
         self._auth = auth_manager
         self._monitor = security_monitor
         self.require_auth_for_restricted = require_auth_for_restricted
+        self.require_fresh_auth_for_dangerous = require_fresh_auth_for_dangerous
 
     def set_confirmer(self, confirmer: Callable[[PermissionRequest], bool]) -> None:
         """Register interactive confirmation callback (e.g., GUI dialog or CLI prompt)."""
@@ -141,17 +145,17 @@ class PermissionManager:
                 self._monitor.record("TOOL_ALLOWED", f"Allowed SAFE tool '{action_name}'.", severity="INFO")
             return True, "Approved (safe tool)."
 
-        # RESTRICTED tier: requires authenticated session (or recent PIN verification) when auth is attached.
-        if level == PermissionLevel.RESTRICTED:
+        # NORMAL & RESTRICTED tiers: rely on the active once-per-session PIN unlock (never re-prompts mid-session).
+        if level in {PermissionLevel.NORMAL, PermissionLevel.RESTRICTED}:
             if self._auth is not None and self.require_auth_for_restricted:
                 auth_res = self._auth.require_authentication(
-                    reason=f"Authorize restricted action: {action_name}",
+                    reason=f"Unlock JARVIS session to run {action_name}",
                     force_fresh=False,
                     allow_windows_hello=True,
                 )
                 if not auth_res.ok:
                     if self._monitor:
-                        self._monitor.record("TOOL_DENIED", f"Auth failed for restricted '{action_name}': {auth_res.message}", severity="WARNING")
+                        self._monitor.record("TOOL_DENIED", f"Auth failed for {level.value} '{action_name}': {auth_res.message}", severity="WARNING")
                     return False, auth_res.message
 
             if require_confirmation_for_restricted:
@@ -160,19 +164,33 @@ class PermissionManager:
                     return False, conf_msg
 
             if self._monitor:
-                self._monitor.record("TOOL_ALLOWED", f"Authorized RESTRICTED tool '{action_name}'.", severity="INFO")
-            return True, "Authorized (restricted tool)."
+                self._monitor.record("TOOL_ALLOWED", f"Authorized {level.value.upper()} tool '{action_name}'.", severity="INFO")
+            return True, f"Authorized ({level.value} tool)."
 
-        # DANGEROUS tier: ALWAYS require fresh reauthentication (if auth attached) AND explicit user confirmation.
+        # PROTECTED tier: always require fresh PIN / Windows Hello verification.
+        if level == PermissionLevel.PROTECTED:
+            if self._auth is not None:
+                auth_res = self._auth.require_authentication(
+                    reason=f"Verify PIN for protected action: {action_name}",
+                    force_fresh=True,
+                    allow_windows_hello=True,
+                )
+                if not auth_res.ok:
+                    if self._monitor:
+                        self._monitor.record("TOOL_DENIED", f"Protected auth denied '{action_name}': {auth_res.message}", severity="WARNING")
+                    return False, auth_res.message
+            return self._request_confirmation(action_name, level, summary, risk_reason, args_preview)
+
+        # DANGEROUS / CONFIRM_REQUIRED tier: requires active unlocked session + explicit user confirmation.
         if self._auth is not None:
             auth_res = self._auth.require_authentication(
-                reason=f"Reauthenticate for dangerous action: {action_name}",
-                force_fresh=True,
+                reason=f"Confirm session for {action_name}",
+                force_fresh=self.require_fresh_auth_for_dangerous,
                 allow_windows_hello=True,
             )
             if not auth_res.ok:
                 if self._monitor:
-                    self._monitor.record("TOOL_DENIED", f"Reauthentication denied '{action_name}': {auth_res.message}", severity="WARNING")
+                    self._monitor.record("TOOL_DENIED", f"Auth denied '{action_name}': {auth_res.message}", severity="WARNING")
                 return False, auth_res.message
 
         return self._request_confirmation(action_name, level, summary, risk_reason, args_preview)

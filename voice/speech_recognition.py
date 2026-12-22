@@ -38,13 +38,27 @@ class SpeechRecognizer:
         audio_manager: AudioManager,
         preferred_engine: str = "auto",
         whisper_model_size: str = "tiny.en",
+        language: str = "en-IN",
     ) -> None:
         self.audio_manager = audio_manager
         self.preferred_engine = preferred_engine
         self.whisper_model_size = whisper_model_size
+        self.language = (language or "en-IN").strip()
         self._faster_whisper_model = None
         self._whisper_cpp_model = None
         self.active_engine = self._detect_best_engine()
+
+    @staticmethod
+    def normalize_punctuation(text: str) -> str:
+        """Normalize raw SAPI dictation capitalization and trailing punctuation cleanly."""
+        cleaned = " ".join(text.strip().split())
+        if not cleaned:
+            return ""
+        cleaned = cleaned[0].upper() + cleaned[1:]
+        if cleaned[-1] not in ".?!":
+            q_starts = ("what ", "why ", "how ", "when ", "where ", "who ", "is ", "are ", "can ", "do ", "does ", "did ", "will ", "would ", "could ", "should ")
+            cleaned += "?" if cleaned.lower().startswith(q_starts) else "."
+        return cleaned
 
     def _detect_best_engine(self) -> str:
         if self.preferred_engine == "faster_whisper" and self._can_import("faster_whisper"):
@@ -68,6 +82,16 @@ class SpeechRecognizer:
         except Exception:
             return False
 
+    @staticmethod
+    def interpret_yes_no(text: str) -> Optional[bool]:
+        """Parse natural spoken confirmation ('yes', 'confirm', 'go ahead' vs 'no', 'cancel')."""
+        norm = text.strip().lower().strip(" .!?,")
+        if norm in {"yes", "yeah", "yep", "confirm", "confirmed", "approve", "do it", "go ahead", "proceed", "ok", "okay"}:
+            return True
+        if norm in {"no", "nope", "cancel", "stop", "abort", "deny", "don't", "do not"}:
+            return False
+        return None
+
     def listen_and_transcribe(
         self,
         max_duration_sec: float = 8.0,
@@ -82,7 +106,7 @@ class SpeechRecognizer:
                 ok=False,
                 text="",
                 engine=self.active_engine,
-                error="No speech detected from microphone.",
+                error="No speech detected from microphone. Check mic level or move closer.",
             )
         return self.transcribe_pcm(pcm_bytes)
 
@@ -116,8 +140,13 @@ class SpeechRecognizer:
                     compute_type="int8",
                 )
             audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            segments, _ = self._faster_whisper_model.transcribe(audio, language="en", vad_filter=True)
-            text = " ".join(seg.text.strip() for seg in segments).strip()
+            segments, _ = self._faster_whisper_model.transcribe(
+                audio,
+                language="en",
+                vad_filter=True,
+                initial_prompt="Indian English Windows desktop assistant commands: Jarvis, Chrome, VS Code, Notepad, Wi-Fi, downloads.",
+            )
+            text = self.normalize_punctuation(" ".join(seg.text.strip() for seg in segments))
             if not text:
                 return TranscriptionResult(ok=False, text="", engine="faster_whisper", error="Could not understand speech.")
             return TranscriptionResult(ok=True, text=text, engine="faster_whisper")
@@ -163,7 +192,10 @@ class SpeechRecognizer:
             escaped = str(tmp_path).replace("'", "''")
             ps_script = (
                 "Add-Type -AssemblyName System.Speech; "
-                "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
+                "$rec = $null; "
+                "try { $ci = [System.Globalization.CultureInfo]::GetCultureInfo($env:JARVIS_STT_LANG); "
+                "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine($ci) } "
+                "catch { $rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine }; "
                 "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
                 f"$rec.SetInputToWaveFile('{escaped}'); "
                 "$out = @(); "
@@ -171,15 +203,18 @@ class SpeechRecognizer:
                 "$rec.Dispose(); "
                 "Write-Output ($out -join ' ')"
             )
+            env = os.environ.copy()
+            env["JARVIS_STT_LANG"] = self.language
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
                 [ps_exe, "-NoProfile", "-STA", "-Command", ps_script],
+                env=env,
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=25,
                 creationflags=creationflags,
             )
-            text = proc.stdout.strip()
+            text = self.normalize_punctuation(proc.stdout.strip())
             if proc.returncode == 0 and text:
                 return TranscriptionResult(ok=True, text=text, engine="windows_sapi")
             err = proc.stderr.strip() or "No speech recognized."

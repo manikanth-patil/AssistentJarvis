@@ -1,8 +1,22 @@
-# JARVIS — Personal Windows AI Desktop Assistant
+# JARVIS — Background-First Personal AI Desktop Assistant
 
-A modular, futuristic Windows 11 desktop AI assistant built in Python (`D:\JarvisDesktop`) with native Windows ARM64 compatibility (Snapdragon X / Samsung Galaxy Book 4 Edge), Google Gemini multi-turn intelligence, local voice wake-word/STT/TTS, allowlisted computer automation, SQLite persistent memory, and a PySide6 HUD with system tray support.
+A compact, background-first Windows 11 personal AI desktop assistant built in Python (`D:\JarvisDesktop`) with native Windows ARM64 compatibility (Snapdragon X / Samsung Galaxy Book 4 Edge), Google Gemini multi-turn intelligence, local voice wake-word/STT/TTS, allowlisted computer automation, once-per-session PIN authentication, live background task activity tracking, and full Windows system tray operation.
 
 > **Project separation:** This desktop assistant lives exclusively in `D:\JarvisDesktop` and does **not** touch the Android project in `D:\kanmani`.
+
+---
+
+## Background-First Experience, Voice & Local Gesture Vision
+
+- **Minimal Futuristic Floating Assistant:** Draggable, resizable frameless obsidian-glass window showing the large animated AI orb, fluid audio wave, compact command/response card, live automation task activity only when active, command input (`Ctrl+K`), and 5 essential controls (**Mic**, **Camera**, **System Audio**, **Settings**, **Stop**).
+- **Local Camera & Hand Gesture Control (`vision/`):** Uses ARM64-native `PySide6.QtMultimedia` (Windows Media Foundation) + `onnxruntime` / pure-`numpy` fallback without requiring x64-only `mediapipe` or `opencv-python` wheels. Supports 12 gestures (`OPEN_PALM`, `CLOSED_FIST`, `THUMB_UP`, `THUMB_DOWN`, `INDEX_POINT`, `PINCH`, `TWO_FINGERS`, `THREE_FINGERS`, `SWIPE_LEFT`, `SWIPE_RIGHT`, `HAND_RAISED` held 2s, `HAND_REMOVED`), optional smoothed virtual mouse + click/drag/scroll, Presentation Mode, Media Mode, and an unmistakable **● CAMERA LIVE** indicator. Camera frames stay in RAM only (zero disk recordings, never uploaded to Gemini).
+- **System Tray First:** Closing or minimizing hides the window into the Windows System Tray while keeping background wake-word detection, microphone listening, reminders, and active automations running.
+- **Voice Visibility & Task Controls:**
+  - `"JARVIS, minimize yourself."` — Hides the floating window to the tray while keeping background voice listening active.
+  - `"JARVIS, show yourself."` — Restores the floating assistant window cleanly without re-asking for your PIN.
+  - `"JARVIS, pause/resume/stop the current task."` — Pauses, resumes, or cancels active background operations.
+  - `"JARVIS, lock yourself."` — Explicitly locks the authenticated session.
+- **Once-Per-Session PIN Authentication:** Authenticate once when launching JARVIS (via salted `scrypt` PIN or Windows Hello). Normal commands (`open Chrome`, `search`, `take a screenshot`, `read approved files`, `media controls`) execute without repeated PIN prompts and stay unlocked across tray minimize/restore until explicit lock or exit. Destructive actions require explicit confirmation, and protected security/key changes verify freshly.
 
 ---
 
@@ -31,21 +45,30 @@ D:\JarvisDesktop
 ├── core/
 │   ├── assistant.py              # Central coordinator + HKCU Windows startup registration
 │   ├── intent_parser.py          # Fast deterministic local command & memory router
+│   ├── nexus_events.py           # Real-time backend event bus, pipeline node states & cancellation
+│   ├── system_monitor.py         # psutil + safe Windows hardware telemetry (honest N/A fallback)
+│   ├── workflow_engine.py        # Visual Workflow Studio allowlisted node engine & JSON persistence
 │   ├── task_planner.py           # Multi-step Gemini JSON planner + post-execution verification
 │   ├── tool_manager.py           # Strict allowlist registry (never runs arbitrary AI shell strings)
 │   └── permissions.py            # Confirmation gate for destructive/sensitive actions
 ├── memory/
-│   ├── database.py               # SQLite schema (messages, user_memory, task_audit)
+│   ├── database.py               # SQLite schema (messages, user_memory, task_audit with duration_ms)
 │   └── memory_manager.py         # Date-based chat recall, deduplicated facts, secret blocking
+├── vision/
+│   ├── camera_manager.py         # ARM64 QtMultimedia camera discovery, local RAM capture & teardown
+│   ├── hand_tracking.py          # ONNX / optional MediaPipe / ARM64 contour fallback hand tracker
+│   ├── gesture_recognition.py    # 12 gestures, temporal smoothing, cooldowns & 2s arming hold
+│   ├── virtual_mouse.py          # Calibrated pointer smoothing, pinch click/drag, 2-finger scroll
+│   └── gesture_controller.py     # Mapped actions, presentation mode, audit log & Emergency Stop
 ├── interface/
-│   ├── hud_logic.py              # Pure-Python HUD theme palette, state mapping & performance profiles
-│   ├── theme.py                  # Qt QSS helpers referencing centralized THEME tokens
-│   ├── hud_widgets.py            # Corner-bracket HudPanel & skippable terminal BootSequenceOverlay
-│   ├── main_window.py            # Cinematic HUD, boot overlay, PIN setup, tray & debug State Simulator
-│   ├── orb.py                    # Allocation-light QPainter arc-reactor orb across 8 animated states
-│   ├── conversation_view.py      # Typewriter/slide-in chat feed + always-on typed command bar
-│   └── settings.py               # PIN/DPAPI manager, performance/motion, approved folders & audit log
-└── tests/                        # Automated pytest suite
+│   ├── assistant_window.py       # Minimal floating assistant UI, orb hero, cursor overlay & tray
+│   ├── main_window.py            # Exports JarvisMainWindow = JarvisFloatingWindow
+│   ├── hud_logic.py              # Pure-Python palette, state mapping & performance profiles
+│   ├── theme.py                  # Frosted glass QSS styling helpers
+│   ├── hud_widgets.py            # Fluid harmonic AudioWaveformWidget & spatial glass helpers
+│   ├── orb.py                    # Volumetric QPainter animated AI orb across 9 states
+│   └── settings.py               # Modal Settings dialog (PIN, DPAPI key, voice, approved folders, audit)
+└── tests/                        # Automated pytest suite (including test_background_session.py)
 ```
 
 ---
@@ -102,10 +125,11 @@ D:\JarvisDesktop
 
 ## First-Run PIN Setup & Recovery
 
-- On first launch, JARVIS displays **First-Run Setup — Create Your JARVIS PIN** (4+ characters, stored as a salted `scrypt` hash in `data/auth_pin.json`).
+- On first launch, JARVIS displays **Create Your JARVIS PIN** (4+ characters, stored as a salted `scrypt` hash in `data/auth_pin.json`).
+- On subsequent launches, JARVIS prompts **once** to unlock the application session (via PIN or Windows Hello). Once authenticated, normal operations (`open Chrome`, `search`, `screenshot`, `read approved files`, `media controls`) execute without repeated PIN prompts and remain unlocked across minimizing to and restoring from the Windows System Tray.
 - Repeated wrong PINs display remaining attempts and enforce an escalating cooldown lockout after 5 failures.
 - **Forgotten PIN Reset:** There is no backdoor recovery. To reset a forgotten PIN, completely close JARVIS and delete `data\auth_pin.json`, then restart JARVIS to create a new PIN.
-- You can use **Typed Commands** or `SAFE` local commands anytime, while `RESTRICTED` / `DANGEROUS` actions require PIN authentication.
+- Destructive operations (`CONFIRMATION REQUIRED`) request explicit approval, and `PROTECTED` changes (PIN change, security settings, API key changes, Emergency Stop reset) still require fresh verification.
 
 ---
 

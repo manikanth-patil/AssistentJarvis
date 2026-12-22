@@ -29,17 +29,18 @@
 - **Brute-Force Lockout:** 5 consecutive failed PIN attempts trigger an exponential cooldown lockout (30s base doubling on repeated failures), show remaining attempts in the prompt, and emit `AUTH_LOCKOUT` security events.
 - **Windows Hello Integration:** Supports `Windows.Security.Credentials.UI.UserConsentVerifier` verification when enabled on Windows 11. If unavailable or cancelled, JARVIS falls back cleanly to PIN verification—never bypassing authentication.
 - **Wake-Word Non-Auth Policy:** `PinAuthManager.authenticate_voice_only()` explicitly rejects voice as authentication.
-- **Reauthentication:** `DANGEROUS` actions, Emergency Stop resets, API key updates/removals, and changes to security settings require **fresh** PIN/Windows Hello verification (`force_fresh=True`).
+- **Reauthentication:** Once authenticated at session start, `NORMAL` actions do not re-prompt for a PIN (including across tray minimize/restore). `DANGEROUS` / `CONFIRM_REQUIRED` actions require explicit interactive confirmation, while `PROTECTED` changes (Emergency Stop reset, API key updates/removals, PIN rotation, and security settings) require **fresh** PIN/Windows Hello verification (`force_fresh=True`).
 
 ---
 
-## 3. Three-Tier Command Authorization (`core/permissions.py`, `core/tool_manager.py`)
+## 3. Command Authorization Tiers (`core/permissions.py`, `core/tool_manager.py`)
 
 | Tier | Policy | Example Tools |
 |---|---|---|
-| **SAFE** | Allowed immediately; logged to audit stream | `check_battery`, `system_info`, `storage_info`, `current_datetime`, `adjust_volume`, `find_files`, `switch_window`, `recall_memory`, `debug_error` |
-| **RESTRICTED** | Requires unlocked PIN session (configurable) + approved path/URL checks | `open_application`, `open_website`, `search_web`, `summarize_webpage`, `create_folder`, `create_text_file`, `read_document`, `copy_item`, `open_project_vscode`, `explain_code`, `run_dev_command`, `remember_fact` |
-| **DANGEROUS** | Requires **fresh PIN/Hello reauthentication** AND explicit interactive confirmation dialog | `close_application`, `rename_item`, `move_item`, `organize_folder`, overwriting existing files (`allow_overwrite=True`) |
+| **SAFE** | Allowed immediately; logged to audit stream | `check_battery`, `system_info`, `storage_info`, `current_datetime`, `adjust_volume`, `media_control`, `find_files`, `switch_window`, `recall_memory`, `debug_error`, `minimize_assistant`, `show_assistant`, `task_control` |
+| **NORMAL / RESTRICTED** | Authenticated once per session (stays unlocked across tray minimize/restore); no repeat PIN prompts | `open_application`, `open_website`, `search_web`, `summarize_webpage`, `take_screenshot`, `create_folder`, `create_text_file`, `read_document`, `copy_item`, `open_project_vscode`, `explain_code`, `read_clipboard`, `run_dev_command`, `remember_fact` |
+| **CONFIRMATION REQUIRED (`DANGEROUS`)** | Uses active authenticated session AND requires explicit interactive confirmation dialog | `close_application`, `rename_item`, `move_item`, `organize_folder`, overwriting existing files (`allow_overwrite=True`) |
+| **PROTECTED** | Requires **fresh** PIN / Windows Hello verification | Rotate PIN, modify security settings / approved directories, update/remove Gemini DPAPI key, reset Emergency Stop |
 | **BLOCKED** | Hard-denied at parser, planner, and tool layers | Disabling Windows Defender/Firewall/UAC, silent admin elevation, shell binaries (`cmd.exe`, `powershell.exe`, `regedit`), browser credential harvesting, SSRF private/metadata IPs |
 
 ---

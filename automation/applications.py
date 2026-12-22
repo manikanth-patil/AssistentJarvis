@@ -163,6 +163,46 @@ def _resolve_executable(spec: Dict[str, object]) -> Optional[str]:
     return None
 
 
+def _search_app_paths_registry(query: str) -> List[Tuple[str, str]]:
+    """Inspect Windows App Paths registry keys for safely launchable registered executables."""
+    results: List[Tuple[str, str]] = []
+    if os.name != "nt":
+        return results
+    try:
+        import winreg
+    except ImportError:
+        return results
+
+    needle = query.strip().lower()
+    subkey_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey_path) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if _is_blocked_name(name):
+                        continue
+                    stem = Path(name).stem.lower()
+                    if needle and needle not in stem:
+                        continue
+                    try:
+                        with winreg.OpenKey(root_key, name) as app_key:
+                            exe_val, _ = winreg.QueryValueEx(app_key, "")
+                            exe_path = os.path.expandvars(str(exe_val).strip().strip('"'))
+                            if exe_path and Path(exe_path).exists() and not _is_blocked_name(exe_path):
+                                results.append((name, exe_path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return results
+
+
 def _search_start_menu(query: str) -> Optional[Path]:
     """Locate a safe Start Menu .lnk shortcut matching the requested application name."""
     roots = [
@@ -232,8 +272,17 @@ class ApplicationController:
                 except OSError as exc:
                     return AppActionResult(False, f"Failed to launch {display_name}: {exc}")
 
-        # Only inspect Start Menu .lnk shortcuts without extra CLI args (never arbitrary PATH binaries).
+        # Search registered App Paths executables and Start Menu .lnk shortcuts safely.
         if not safe_args:
+            reg_hits = _search_app_paths_registry(app_name)
+            if reg_hits:
+                disp, exe_path = reg_hits[0]
+                try:
+                    subprocess.Popen([exe_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return AppActionResult(True, f"Opening {Path(disp).stem}.", target=exe_path)
+                except OSError as exc:
+                    return AppActionResult(False, f"Failed to launch {disp}: {exc}")
+
             shortcut = _search_start_menu(app_name)
             if shortcut is not None:
                 try:
@@ -243,6 +292,63 @@ class ApplicationController:
                     return AppActionResult(False, f"Failed to open {shortcut.stem}: {exc}")
 
         return AppActionResult(False, f"'{app_name.strip()}' is not in the approved application list or is not installed.")
+
+    def search_installed_applications(self, query: str = "") -> AppActionResult:
+        """Search allowlisted apps, Windows App Paths registry, and Start Menu shortcuts."""
+        needle = query.strip().lower()
+        found: List[str] = []
+        for k, spec in _APP_CATALOG.items():
+            disp = str(spec["display"])
+            if not needle or needle in k or needle in disp.lower():
+                found.append(disp)
+        for name, exe_path in _search_app_paths_registry(query)[:12]:
+            label = f"{Path(name).stem} ({exe_path})"
+            if label not in found:
+                found.append(label)
+        roots = [
+            Path(os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs")),
+            Path(os.path.expandvars(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs")),
+        ]
+        for root in roots:
+            if not root.exists():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem
+                low = stem.lower()
+                if any(bad in low for bad in ("powershell", "command prompt", "terminal", "admin", "uninstall")):
+                    continue
+                if (not needle or needle in low) and stem not in found:
+                    found.append(stem)
+                    if len(found) >= 25:
+                        break
+        if not found:
+            return AppActionResult(True, f"No installed applications matched '{query}'.")
+        return AppActionResult(True, "Matching applications:\n" + "\n".join(f"- {item}" for item in found[:20]))
+
+    def show_desktop(self) -> AppActionResult:
+        """Minimize visible desktop windows to reveal the Windows desktop."""
+        return self.minimize_all_except(keep_title_substring="__NONE__")
+
+    def close_active_window(self) -> AppActionResult:
+        """Send a graceful WM_CLOSE to the currently focused non-system user window."""
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        except AttributeError:
+            return AppActionResult(False, "Closing the active window requires Windows.")
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return AppActionResult(False, "No active foreground window detected.")
+        length = int(user32.GetWindowTextLengthW(hwnd))
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+        if not title or "jarvis" in title.lower() or _is_blocked_name(title):
+            return AppActionResult(False, f"Refusing to close protected or assistant window '{title or 'unknown'}'.")
+        WM_CLOSE = 0x0010
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        return AppActionResult(True, f"Sent close request to '{title}'.", target=title)
 
     def close_application(self, app_name: str) -> AppActionResult:
         """Close a running user application gracefully (critical Windows processes are blocked)."""
@@ -330,3 +436,57 @@ class ApplicationController:
                     return AppActionResult(False, f"Could not focus window '{title}': {exc}")
 
         return AppActionResult(False, f"No open window matched '{title_query}'.")
+
+    def list_windows_summary(self) -> AppActionResult:
+        """Return a readable summary of visible top-level windows."""
+        windows = self.list_open_windows()
+        titles = [title for _hwnd, title in windows[:15] if title]
+        if not titles:
+            return AppActionResult(True, "No visible application windows were detected.")
+        bullet_list = "\n".join(f"- {t}" for t in titles)
+        return AppActionResult(True, f"Open windows ({len(titles)} shown):\n{bullet_list}")
+
+    def control_window(self, title_query: str, action: str) -> AppActionResult:
+        """Minimize, maximize, restore, or focus a visible window matching title_query."""
+        mode = action.strip().lower()
+        sw_map = {"minimize": 6, "maximize": 3, "restore": 9, "focus": 9}
+        if mode not in sw_map:
+            return AppActionResult(False, f"Unsupported window action '{action}'. Use minimize, maximize, restore, or focus.")
+
+        needle = title_query.strip().lower()
+        if not needle:
+            return AppActionResult(False, "Specify the window title or application name.")
+
+        for hwnd, title in self.list_open_windows():
+            if needle in title.lower():
+                try:
+                    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                    user32.ShowWindow(hwnd, sw_map[mode])
+                    if mode in {"focus", "restore", "maximize"}:
+                        user32.SetForegroundWindow(hwnd)
+                    return AppActionResult(True, f"{mode.capitalize()}d '{title}'.", target=title)
+                except Exception as exc:
+                    return AppActionResult(False, f"Could not {mode} '{title}': {exc}")
+
+        return AppActionResult(False, f"No open window matched '{title_query}'.")
+
+    def minimize_all_except(self, keep_title_substring: str = "J.A.R.V.I.S.") -> AppActionResult:
+        """Minimize clutter windows while keeping the JARVIS HUD visible."""
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        except AttributeError:
+            return AppActionResult(False, "Window control requires Windows.")
+
+        SW_MINIMIZE = 6
+        minimized = 0
+        keep_low = keep_title_substring.lower()
+        for hwnd, title in self.list_open_windows():
+            low = title.lower()
+            if keep_low in low or low in {"program manager", "windows input experience"}:
+                continue
+            try:
+                user32.ShowWindow(hwnd, SW_MINIMIZE)
+                minimized += 1
+            except Exception:
+                continue
+        return AppActionResult(True, f"Minimized {minimized} background window(s) for focus mode.")

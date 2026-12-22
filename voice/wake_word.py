@@ -53,10 +53,12 @@ class WakeWordEngine:
     def _can_trigger(self) -> bool:
         if self.audio_manager.is_paused():
             return False
-        if self.audio_manager.is_speaking_or_cooling_down(1.5):
+        if self.audio_manager.is_capturing():
+            return False
+        if self.audio_manager.is_speaking_or_cooling_down(1.6):
             return False
         now = time.monotonic()
-        if (now - self._last_trigger_time) < 2.5:
+        if (now - self._last_trigger_time) < 2.2:
             return False
         self._last_trigger_time = now
         return True
@@ -136,15 +138,21 @@ class WakeWordEngine:
             logger.info("Wake-word listener active via openwakeword.")
 
             chunk_samples = 1280  # 80ms at 16kHz
+            dev_idx = self.audio_manager.get_input_device()
             with sd.InputStream(
                 samplerate=16000,
                 channels=1,
                 dtype="int16",
                 blocksize=chunk_samples,
+                device=dev_idx,
             ) as stream:
                 while not self._stop_event.is_set():
-                    if self.audio_manager.is_paused() or self.audio_manager.is_speaking_or_cooling_down(1.5):
-                        time.sleep(0.1)
+                    if (
+                        self.audio_manager.is_paused()
+                        or self.audio_manager.is_capturing()
+                        or self.audio_manager.is_speaking_or_cooling_down(1.6)
+                    ):
+                        time.sleep(0.08)
                         continue
 
                     audio_block, _ = stream.read(chunk_samples)

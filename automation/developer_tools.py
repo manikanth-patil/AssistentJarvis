@@ -51,6 +51,8 @@ class DeveloperTools:
         self._files = file_manager or FileManager()
         self._gemini = gemini_client
         self._monitor = security_monitor
+        self.last_project_dir: Optional[Path] = None
+        self.last_test_output: str = ""
 
     def find_project_path(self, project_name: str) -> Optional[Path]:
         """Locate a project folder strictly inside configured/approved directories."""
@@ -92,8 +94,101 @@ class DeveloperTools:
             )
         res = self._apps.open_application("vscode", extra_args=[str(project_path)])
         if res.ok:
+            self.last_project_dir = project_path
             return DevActionResult(True, f"Opened '{project_path.name}' ({project_path}) in Visual Studio Code.", str(project_path))
         return DevActionResult(False, res.message)
+
+    def _resolve_target_project(self, project_hint: str = "") -> Optional[Path]:
+        if project_hint.strip():
+            found = self.find_project_path(project_hint.strip())
+            if found is not None:
+                self.last_project_dir = found
+                return found
+        if self.last_project_dir is not None and self.last_project_dir.exists():
+            return self.last_project_dir
+        for raw_dir in self._project_dirs_provider():
+            ok_r, resolved_r, _ = self._files.validate_path(str(raw_dir), for_read=True)
+            if ok_r and resolved_r is not None and resolved_r.exists():
+                self.last_project_dir = resolved_r
+                return resolved_r
+        return None
+
+    def inspect_project(self, project_hint: str = "") -> DevActionResult:
+        """Analyze project structure, languages (.py/.java/.c/.cpp/.js/.sql), and README summary."""
+        root = self._resolve_target_project(project_hint)
+        if root is None:
+            return DevActionResult(False, "No approved project directory found. Check Settings -> Approved/Project Folders.")
+        exts_interest = {".py", ".java", ".c", ".cpp", ".h", ".js", ".ts", ".sql", ".md"}
+        counts: Dict[str, int] = {}
+        sample_files: List[str] = []
+        skip = {".git", "__pycache__", ".venv", "venv", "node_modules", "build", "dist"}
+        total = 0
+        for p in root.rglob("*"):
+            if any(part in skip or part.startswith(".") for part in p.parts):
+                continue
+            if p.is_file():
+                total += 1
+                suf = p.suffix.lower()
+                if suf in exts_interest:
+                    counts[suf] = counts.get(suf, 0) + 1
+                if len(sample_files) < 12:
+                    sample_files.append(str(p.relative_to(root)))
+                if total >= 600:
+                    break
+        lang_summary = ", ".join(f"{ext}: {cnt}" for ext, cnt in sorted(counts.items(), key=lambda x: -x[1])) or "no common source files"
+        return DevActionResult(
+            True,
+            f"Project '{root.name}' ({root}): {total} scanned file(s) [{lang_summary}].\nKey files:\n"
+            + "\n".join(f"- {sf}" for sf in sample_files),
+            output=str(root),
+        )
+
+    def run_project_tests(self, project_hint: str = "") -> DevActionResult:
+        """Run allowlisted pytest inside an approved project and retain output for failure explanation."""
+        root = self._resolve_target_project(project_hint)
+        if root is None:
+            return DevActionResult(False, "Specify or open an approved project directory first.")
+        res = self.run_allowlisted_command("pytest", working_dir=str(root))
+        self.last_test_output = res.output or res.message
+        return res
+
+    def explain_last_test_failure(self) -> DevActionResult:
+        """Analyze cached output from the most recent allowlisted test run."""
+        if not self.last_test_output.strip():
+            return DevActionResult(False, "No recent test output is cached. Run project tests first.")
+        return self.debug_error_text(self.last_test_output)
+
+    def find_symbol_in_project(self, symbol: str, project_hint: str = "") -> DevActionResult:
+        """Search source files in an approved project for function/class definitions matching symbol."""
+        needle = symbol.strip()
+        if not needle:
+            return DevActionResult(False, "Specify a function, class, or error keyword to search for.")
+        root = self._resolve_target_project(project_hint)
+        if root is None:
+            return DevActionResult(False, "No approved project directory found.")
+        res = self._files.search_file_contents(needle, search_root=str(root), max_matches=12)
+        return DevActionResult(res.ok, res.message, output="\n".join(res.items or []))
+
+    def prepare_git_commit(self, project_hint: str = "") -> DevActionResult:
+        """Inspect git status/branch (read-only) and prepare a suggested commit message without pushing."""
+        root = self._resolve_target_project(project_hint)
+        if root is None:
+            return DevActionResult(False, "No approved project directory found.")
+        st = self.run_allowlisted_command("git_status", working_dir=str(root))
+        br = self.run_allowlisted_command("git_branch", working_dir=str(root))
+        if not st.ok:
+            return DevActionResult(False, f"Could not inspect Git repository at {root}: {st.message}")
+        msg = f"Branch: {br.output or 'unknown'}\nStatus:\n{st.output or 'clean'}"
+        if self._gemini is not None and st.output:
+            guarded = wrap_untrusted_content("git_status", st.output, security_monitor=self._monitor)
+            ai = self._gemini.generate(
+                prompt=f"Suggest one concise imperative Git commit message (no execution) for:\n{guarded.wrapped_text}",
+                temperature=0.2,
+                max_output_tokens=120,
+            )
+            if ai.ok:
+                msg += f"\n\nSuggested commit message (run/confirm before committing): {ai.text.strip()}"
+        return DevActionResult(True, msg, output=msg)
 
     def explain_source_file(self, file_path: str, question: str = "") -> DevActionResult:
         """Read an approved source file and analyze it safely using untrusted-data isolation."""
