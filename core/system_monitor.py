@@ -167,3 +167,51 @@ class SystemMonitorService:
         if precision == 0:
             return f"{int(round(val))}{suffix}"
         return f"{val:.{precision}f}{suffix}"
+
+    def diagnose_performance(self, focus: str = "general", top_n: int = 5) -> str:
+        """Analyze real OS metrics and top consumers cleanly without modifying processes."""
+        snap = self.collect(max_processes=max(3, top_n))
+        cpu_txt = self.format_metric(snap.cpu_percent, "%", 1)
+        ram_txt = (
+            f"{snap.ram_percent:.1f}% ({snap.ram_used_gb:.1f}/{snap.ram_total_gb:.1f} GB)"
+            if snap.ram_percent is not None and snap.ram_used_gb is not None and snap.ram_total_gb is not None
+            else self.format_metric(snap.ram_percent, "%", 1)
+        )
+        disk_txt = (
+            f"{snap.disk_percent:.1f}% used ({snap.disk_free_gb:.1f} GB free)"
+            if snap.disk_percent is not None and snap.disk_free_gb is not None
+            else self.format_metric(snap.disk_percent, "%", 1)
+        )
+        batt_txt = (
+            f"{int(round(snap.battery_percent))}% ({'plugged in' if snap.power_plugged else 'on battery'})"
+            if snap.battery_percent is not None
+            else "N/A"
+        )
+
+        notes: List[str] = []
+        if snap.ram_percent is not None and snap.ram_percent >= 85.0:
+            notes.append("High RAM usage (>=85%) may be slowing down switching and multitasking.")
+        if snap.cpu_percent is not None and snap.cpu_percent >= 80.0:
+            notes.append("High CPU utilization (>=80%) is keeping cores busy.")
+        if snap.disk_percent is not None and snap.disk_percent >= 90.0:
+            notes.append("Low free disk space (>=90% full) can degrade paging and I/O.")
+        if not notes:
+            notes.append("CPU, memory, and disk utilization are within normal operating ranges.")
+
+        top_lines = [
+            f"- {p.name} (PID {p.pid}): {p.memory_mb:.1f} MB RAM, {p.cpu_percent:.1f}% CPU"
+            for p in snap.top_processes[:top_n]
+        ] or ["- Detailed process telemetry requires psutil."]
+
+        if focus == "memory":
+            return "Top memory-consuming processes:\n" + "\n".join(top_lines) + f"\nTotal RAM: {ram_txt}."
+        if focus == "slow":
+            return (
+                f"Performance Diagnosis: {' '.join(notes)}\n"
+                f"CPU: {cpu_txt} | RAM: {ram_txt} | Disk: {disk_txt} | Battery: {batt_txt}\n"
+                "Top resource consumers:\n" + "\n".join(top_lines)
+            )
+        return (
+            f"System Performance: CPU {cpu_txt} | RAM {ram_txt} | Disk {disk_txt} | Battery {batt_txt} | Processes {snap.process_count}.\n"
+            f"Assessment: {' '.join(notes)}\nTop processes:\n" + "\n".join(top_lines[:3])
+        )

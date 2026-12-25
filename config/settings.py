@@ -201,6 +201,9 @@ class JarvisSettings:
     restricted_reauth_ttl_seconds: int = 180
     require_pin_for_restricted: bool = True
     performance_mode: str = "Balanced"  # High | Balanced | Battery saver
+    graphics_quality: str = "High"  # Low | Medium | High | Ultra
+    use_gpu_opengl: bool = True
+    immersive_mode: bool = False
     reduce_motion: Optional[bool] = None  # None -> auto-detect Windows animation setting
     camera_id: str = ""
     gesture_profile: str = "default"  # default | media | presentation

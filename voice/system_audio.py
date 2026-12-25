@@ -245,6 +245,7 @@ class SystemAudioListener:
         self._max_pcm_bytes = int(self._max_buffer_seconds * self.SAMPLE_RATE * 2)
         self._stream_runner = stream_runner
         self._on_status_change = on_status_change
+        self._status_listeners: List[Callable[[SystemAudioStatus], None]] = []
         self._music_identifier = music_identifier
 
         self._lock = threading.Lock()
@@ -456,10 +457,21 @@ class SystemAudioListener:
         self._notify()
         return analysis
 
+    def add_status_listener(self, callback: Callable[[SystemAudioStatus], None]) -> None:
+        """Register an observer notified when system audio status changes."""
+        if callback not in self._status_listeners:
+            self._status_listeners.append(callback)
+
     def _notify(self) -> None:
+        status = self.get_status()
         if self._on_status_change is not None:
             try:
-                self._on_status_change(self.get_status())
+                self._on_status_change(status)
+            except Exception:
+                pass
+        for cb in list(self._status_listeners):
+            try:
+                cb(status)
             except Exception:
                 pass
 

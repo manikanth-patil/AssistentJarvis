@@ -122,21 +122,23 @@ class GestureRecognizer:
         lm = hand.landmarks
         palm_len = max(0.04, _dist(lm[0], lm[9]))  # wrist -> middle_mcp scale anchor
 
-        # Pinch check with hysteresis relative to palm size
-        pinch_dist = _dist(lm[4], lm[8]) / palm_len
-        if self._pinching:
-            is_pinch = pinch_dist < self.calibration.pinch_release_threshold
-        else:
-            is_pinch = pinch_dist < self.calibration.pinch_threshold
-        self._pinching = is_pinch
-        if is_pinch:
-            return GestureType.PINCH
-
         idx_up = _finger_extended(lm, 5, 6, 8)
         mid_up = _finger_extended(lm, 9, 10, 12)
         ring_up = _finger_extended(lm, 13, 14, 16)
         pinky_up = _finger_extended(lm, 17, 18, 20)
         thumb_ext = _dist(lm[4], lm[5]) > (palm_len * 0.48) and _dist(lm[4], lm[17]) > (palm_len * 0.72)
+
+        # Pinch check with hysteresis: never treat a curled closed fist or thumb up/down as a pinch
+        pinch_dist = _dist(lm[4], lm[8]) / palm_len
+        index_raised_for_pinch = _dist(lm[0], lm[8]) > (_dist(lm[0], lm[5]) * 1.12)
+        can_pinch = idx_up or mid_up or ring_up or pinky_up or index_raised_for_pinch
+        if self._pinching:
+            is_pinch = can_pinch and (pinch_dist < self.calibration.pinch_release_threshold)
+        else:
+            is_pinch = can_pinch and (pinch_dist < self.calibration.pinch_threshold)
+        self._pinching = is_pinch
+        if is_pinch:
+            return GestureType.PINCH
 
         # Thumbs Up / Thumbs Down when 4 fingers are curled
         if not idx_up and not mid_up and not ring_up and not pinky_up:
@@ -252,6 +254,7 @@ class GestureRecognizer:
                 triggered = swipe_gesture
                 self._last_cooldowns[swipe_gesture] = now
                 self._motion_trail.clear()
+                self._history.clear()
         else:
             self._history.append(static_g)
             need = max(1, cal.stability_frames)
@@ -284,7 +287,7 @@ class GestureRecognizer:
     def _detect_swipe(self, now: float) -> Optional[GestureType]:
         window = self.calibration.swipe_window_seconds
         recent = [(t, x) for t, x in self._motion_trail if (now - t) <= window]
-        if len(recent) < 4:
+        if len(recent) < 2 or recent[-1][0] <= recent[0][0]:
             return None
         dx = recent[-1][1] - recent[0][1]
         if dx >= self.calibration.swipe_delta_x:

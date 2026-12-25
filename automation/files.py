@@ -23,6 +23,7 @@ from core.security_monitor import SecurityMonitor
 logger = logging.getLogger("jarvis.automation.files")
 
 _TEXT_EXTENSIONS = {".txt", ".md", ".py", ".json", ".csv", ".log", ".yaml", ".yml", ".ini", ".toml", ".xml"}
+_READABLE_CODE_EXTENSIONS = {".java", ".c", ".cpp", ".h", ".hpp", ".js", ".ts", ".jsx", ".tsx", ".kt", ".go", ".rs", ".css", ".html", ".sql"}
 _MAX_READ_CHARS = 12000
 
 _BLOCKED_FILENAMES = {
@@ -395,7 +396,7 @@ class FileManager:
 
         ext = target.suffix.lower()
         try:
-            if ext in _TEXT_EXTENSIONS:
+            if ext in (_TEXT_EXTENSIONS | _READABLE_CODE_EXTENSIONS):
                 raw = target.read_text(encoding="utf-8", errors="replace")
                 truncated = len(raw) > _MAX_READ_CHARS
                 snippet = raw[:_MAX_READ_CHARS]
@@ -490,6 +491,14 @@ class FileManager:
                             if not c.tag.endswith("}c"):
                                 continue
                             ctype = c.attrib.get("t", "")
+                            is_el = next((ch for ch in c if ch.tag.endswith("}is")), None)
+                            if ctype == "inlineStr" or is_el is not None:
+                                inline_root = is_el if is_el is not None else c
+                                parts = [t.text for t in inline_root.iter() if t.tag.endswith("}t") and t.text]
+                                val = "".join(parts)
+                                if val:
+                                    vals.append(val)
+                                continue
                             v_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
                             if v_el is None or v_el.text is None:
                                 continue
@@ -552,6 +561,36 @@ class FileManager:
                 target.write_text(content, encoding="utf-8")
                 return FileOpResult(True, f"Created report at {target}.", path=str(target))
 
+            if ext == ".docx":
+                try:
+                    import docx  # type: ignore[import-not-found]
+
+                    d = docx.Document()
+                    d.add_heading(title, level=1)
+                    for para in body.splitlines():
+                        if para.strip():
+                            d.add_paragraph(para.strip())
+                    d.save(str(target))
+                except ImportError:
+                    self._write_minimal_docx(target, title, body)
+                extracted = self._extract_docx_text(target)
+                if not target.exists() or title not in extracted:
+                    return FileOpResult(False, f"DOCX verification failed for {target}.")
+                return FileOpResult(True, f"Created and verified Word report at {target}.", path=str(target))
+
+            if ext == ".pptx":
+                self._write_minimal_pptx(target, title, body)
+                extracted = self._extract_pptx_text(target)
+                if not target.exists() or title not in extracted:
+                    return FileOpResult(False, f"PPTX verification failed for {target}.")
+                return FileOpResult(True, f"Created and verified PowerPoint presentation at {target}.", path=str(target))
+
+            if ext == ".pdf":
+                self._write_minimal_pdf(target, title, body)
+                if not target.exists() or not target.read_bytes().startswith(b"%PDF-"):
+                    return FileOpResult(False, f"PDF verification failed for {target}.")
+                return FileOpResult(True, f"Created and verified PDF report at {target}.", path=str(target))
+
             if ext == ".xlsx":
                 rows = [line.split(",") for line in body.splitlines() if line.strip()] or [[title]]
                 try:
@@ -568,9 +607,133 @@ class FileManager:
                     # Pure stdlib minimal valid XLSX package fallback
                     self._write_minimal_xlsx(target, [[title]] + [[c.strip() for c in r] for r in rows])
                 return FileOpResult(True, f"Created Excel report at {target}.", path=str(target))
-            return FileOpResult(False, f"Unsupported report format '{ext}'. Use .md, .txt, .csv, or .xlsx.")
+            return FileOpResult(False, f"Unsupported report format '{ext}'. Use .md, .txt, .csv, .xlsx, .docx, .pptx, or .pdf.")
         except OSError as exc:
             return FileOpResult(False, f"Failed to write report: {exc}")
+
+    @staticmethod
+    def _write_minimal_docx(target: Path, title: str, body: str) -> None:
+        from xml.sax.saxutils import escape
+
+        lines = [title] + [ln.strip() for ln in body.splitlines() if ln.strip()]
+        p_xml = "".join(f"<w:p><w:r><w:t>{escape(ln)}</w:t></w:r></w:p>" for ln in lines)
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{p_xml}</w:body></w:document>"
+        )
+        rels = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+            "</Relationships>"
+        )
+        ctypes_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>"
+        )
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", ctypes_xml)
+            zf.writestr("_rels/.rels", rels)
+            zf.writestr("word/document.xml", doc_xml)
+
+    @staticmethod
+    def _write_minimal_pptx(target: Path, title: str, body: str) -> None:
+        from xml.sax.saxutils import escape
+
+        sections = [s.strip() for s in body.split("\n\n") if s.strip()]
+        if not sections:
+            chunks = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            sections = ["\n".join(chunks[i : i + 5]) for i in range(0, max(1, len(chunks)), 5)] if chunks else [title]
+
+        slides = [f"TITLE: {title}"] + sections[:10]
+        slide_entries = []
+        slide_rels = []
+        override_tags = [
+            '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+        ]
+        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for idx, stext in enumerate(slides, start=1):
+                paras = "".join(f"<a:p><a:r><a:t>{escape(ln)}</a:t></a:r></a:p>" for ln in stext.splitlines() if ln.strip())
+                s_xml = (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:bodyPr/>"
+                    f"{paras}"
+                    "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+                )
+                zf.writestr(f"ppt/slides/slide{idx}.xml", s_xml)
+                rid = f"rId{idx}"
+                slide_entries.append(f'<p:sldId id="{255 + idx}" r:id="{rid}"/>')
+                slide_rels.append(
+                    f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{idx}.xml"/>'
+                )
+                override_tags.append(
+                    f'<Override PartName="/ppt/slides/slide{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+                )
+
+            pres_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                f"<p:sldIdLst>{''.join(slide_entries)}</p:sldIdLst></p:presentation>"
+            )
+            pres_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f"{''.join(slide_rels)}</Relationships>"
+            )
+            root_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+                "</Relationships>"
+            )
+            ctypes_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                f"{''.join(override_tags)}</Types>"
+            )
+            zf.writestr("[Content_Types].xml", ctypes_xml)
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("ppt/presentation.xml", pres_xml)
+            zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels)
+
+    @staticmethod
+    def _write_minimal_pdf(target: Path, title: str, body: str) -> None:
+        lines = [title, ""] + [ln.strip()[:92] for ln in body.splitlines() if ln.strip()][:42]
+        ops = ["BT", "/F1 12 Tf", "50 760 Td", "15 TL"]
+        for i, ln in enumerate(lines):
+            esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            ops.append(f"({esc}) Tj" if i == 0 else f"T* ({esc}) Tj")
+        ops.append("ET")
+        stream = ("\n".join(ops)).encode("latin-1", errors="replace")
+
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+            b"4 0 obj\n<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_start = len(out)
+        out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_start}\n%%EOF\n".encode("ascii"))
+        target.write_bytes(bytes(out))
 
     @staticmethod
     def _write_minimal_xlsx(target: Path, rows: List[List[str]]) -> None:
@@ -951,6 +1114,230 @@ class FileManager:
             return FileOpResult(True, "No accessible files found in approved directories.", items=[])
         lines = [f"{p} ({sz / (1024 * 1024):.1f} MB)" for sz, p in top]
         return FileOpResult(True, f"Top {len(top)} largest file(s) in approved folders:\n" + "\n".join(f"- {l}" for l in lines), items=[p for _, p in top])
+
+    def find_latest_file(
+        self,
+        extension: str = ".pdf",
+        search_root: Optional[str] = None,
+        open_now: bool = False,
+    ) -> FileOpResult:
+        """Find the most recently modified file with the requested extension inside approved folders."""
+        ext = extension.strip().lower() or ".pdf"
+        if not ext.startswith("."):
+            ext = "." + ext
+
+        ok_r, roots, err_r = self._resolve_search_roots(search_root)
+        if not ok_r:
+            return FileOpResult(False, err_r)
+
+        candidates: List[Tuple[float, str]] = []
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "$RECYCLE.BIN"}
+        scanned = 0
+        for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                for fname in filenames:
+                    if scanned >= 4000:
+                        break
+                    candidate = Path(dirpath) / fname
+                    if candidate.suffix.lower() != ext or self._is_sensitive_or_protected(candidate):
+                        continue
+                    try:
+                        candidates.append((candidate.stat().st_mtime, str(candidate)))
+                        scanned += 1
+                    except OSError:
+                        continue
+                if scanned >= 4000:
+                    break
+
+        if not candidates:
+            return FileOpResult(False, f"No {ext} files found inside your approved directories.", items=[])
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        newest_path = candidates[0][1]
+        ordered = [p for _, p in candidates[:10]]
+        if open_now:
+            try:
+                os.startfile(newest_path)  # type: ignore[attr-defined]
+                return FileOpResult(True, f"Opening latest {ext} file: {Path(newest_path).name}.", path=newest_path, items=ordered)
+            except OSError as exc:
+                return FileOpResult(False, f"Found {newest_path} but could not open it: {exc}", path=newest_path, items=ordered)
+        return FileOpResult(True, f"Latest {ext} file: {newest_path}.", path=newest_path, items=ordered)
+
+    def find_files_filtered(
+        self,
+        query: str = "",
+        extension: str = "",
+        modified_within_days: Optional[int] = None,
+        min_size_mb: Optional[float] = None,
+        search_root: Optional[str] = None,
+        max_results: int = 25,
+    ) -> FileOpResult:
+        """Search approved files filtering by keyword, extension, recency (days), and minimum size."""
+        ok_r, roots, err_r = self._resolve_search_roots(search_root)
+        if not ok_r:
+            return FileOpResult(False, err_r)
+
+        needle = query.strip().lower()
+        ext = extension.strip().lower()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+        cutoff_ts = (time.time() - (max(0, int(modified_within_days)) * 86400.0)) if modified_within_days is not None else None
+        min_bytes = int(float(min_size_mb) * 1024 * 1024) if min_size_mb is not None else None
+
+        matches: List[Tuple[float, str, int]] = []
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "$RECYCLE.BIN"}
+        scanned = 0
+        for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                for fname in filenames:
+                    if scanned >= 4500:
+                        break
+                    cand = Path(dirpath) / fname
+                    if self._is_sensitive_or_protected(cand):
+                        continue
+                    if ext and cand.suffix.lower() != ext:
+                        continue
+                    if needle and needle not in fname.lower():
+                        # Allow topic matches inside readable small documents when extension/filter is set
+                        matched_content = False
+                        if cand.suffix.lower() in _TEXT_EXTENSIONS or cand.suffix.lower() == ".pdf":
+                            try:
+                                if cand.stat().st_size <= 2_000_000:
+                                    doc = self.read_document(str(cand))
+                                    matched_content = bool(doc.ok and needle in doc.content.lower())
+                            except OSError:
+                                matched_content = False
+                        if not matched_content:
+                            continue
+                    try:
+                        st = cand.stat()
+                    except OSError:
+                        continue
+                    scanned += 1
+                    if cutoff_ts is not None and st.st_mtime < cutoff_ts:
+                        continue
+                    if min_bytes is not None and st.st_size < min_bytes:
+                        continue
+                    matches.append((st.st_mtime, str(cand), st.st_size))
+                if scanned >= 4500:
+                    break
+
+        if not matches:
+            return FileOpResult(True, "No matching files found inside approved directories.", items=[])
+        matches.sort(key=lambda t: t[0], reverse=True)
+        top = matches[:max_results]
+        paths = [p for _, p, _ in top]
+        lines = [f"- {p} ({sz / (1024 * 1024):.1f} MB)" for _, p, sz in top[:10]]
+        return FileOpResult(True, f"Found {len(matches)} matching file(s):\n" + "\n".join(lines), path=paths[0], items=paths)
+
+    def preview_organize_folder(self, folder_path: str) -> FileOpResult:
+        """Dry-run preview of proposed Downloads/folder organization without moving any files."""
+        intel = self.scan_directory_intelligence(folder_path, compute_duplicates=False)
+        if not intel.ok:
+            return FileOpResult(False, intel.message)
+        if not intel.preview_moves:
+            return FileOpResult(True, f"No loose top-level files need organizing in {intel.root_path}.", path=intel.root_path)
+        preview_lines = [f"- {src} -> {dst}" for src, dst in intel.preview_moves[:20]]
+        extra = f"\n(...and {len(intel.preview_moves) - 20} more)" if len(intel.preview_moves) > 20 else ""
+        return FileOpResult(
+            True,
+            f"Proposed organization plan for {intel.root_path} ({len(intel.preview_moves)} file(s), no changes made yet):\n"
+            + "\n".join(preview_lines)
+            + extra,
+            path=intel.root_path,
+            items=[f"{s} -> {d}" for s, d in intel.preview_moves],
+        )
+
+    def summarize_folder(self, folder_path: str) -> FileOpResult:
+        """Summarize file counts, categories, total size, and duplicates in an approved folder."""
+        intel = self.scan_directory_intelligence(folder_path, compute_duplicates=True)
+        if not intel.ok:
+            return FileOpResult(False, intel.message)
+        mb = intel.total_bytes / (1024 * 1024)
+        cats = ", ".join(f"{k}: {v}" for k, v in sorted(intel.category_counts.items())) or "empty"
+        return FileOpResult(
+            True,
+            f"Folder summary for {intel.root_path}: {len(intel.files)} file(s), {mb:.2f} MB total, "
+            f"categories [{cats}], duplicate groups: {len(intel.duplicate_groups)}.",
+            path=intel.root_path,
+        )
+
+    def create_verified_backup(self, source_path: str, backup_root: Optional[str] = None) -> FileOpResult:
+        """Copy a verified timestamped backup of an approved file or folder into Approved Backups/."""
+        ok_s, src, err_s = self.validate_path(source_path, for_read=True)
+        if not ok_s or src is None:
+            return FileOpResult(False, err_s)
+        if not src.exists():
+            return FileOpResult(False, f"Backup source does not exist: {src}")
+
+        roots = self._get_approved_roots()
+        if backup_root:
+            ok_b, anchor, err_b = self.validate_path(backup_root)
+            if not ok_b or anchor is None:
+                return FileOpResult(False, err_b)
+        else:
+            anchor = (roots[0] / "Backups") if roots else (src.parent / "Backups")
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst = anchor / f"{src.stem}_backup_{stamp}{src.suffix if src.is_file() else ''}"
+        ok_d, dst_res, err_d = self.validate_path(str(dst))
+        if not ok_d or dst_res is None:
+            return FileOpResult(False, err_d)
+
+        try:
+            dst_res.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                shutil.copytree(src, dst_res)
+                src_cnt = sum(1 for p in src.rglob("*") if p.is_file())
+                dst_cnt = sum(1 for p in dst_res.rglob("*") if p.is_file())
+                if dst_cnt != src_cnt:
+                    return FileOpResult(False, f"Backup count mismatch ({dst_cnt}/{src_cnt} files copied).", path=str(dst_res))
+                return FileOpResult(True, f"Created verified folder backup ({dst_cnt} file(s)) at {dst_res}.", path=str(dst_res))
+
+            shutil.copy2(src, dst_res)
+            src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+            dst_hash = hashlib.sha256(dst_res.read_bytes()).hexdigest()
+            if src_hash != dst_hash:
+                return FileOpResult(False, "Backup checksum verification failed.", path=str(dst_res))
+            return FileOpResult(True, f"Created verified SHA-256 backup at {dst_res}.", path=str(dst_res))
+        except OSError as exc:
+            return FileOpResult(False, f"Backup failed: {exc}")
+
+    def scan_unsafe_file_types(self, folder_path: Optional[str] = None) -> FileOpResult:
+        """Detect potentially hazardous executable/script/masquerading file types without deleting anything."""
+        ok_r, roots, err_r = self._resolve_search_roots(folder_path)
+        if not ok_r:
+            return FileOpResult(False, err_r)
+
+        risky_exts = {".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".hta", ".scr", ".reg", ".pif"}
+        flagged: List[str] = []
+        skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+        for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                for fname in filenames:
+                    cand = Path(dirpath) / fname
+                    low = fname.lower()
+                    suf = cand.suffix.lower()
+                    double_ext = suf in risky_exts and any(low.endswith(f"{doc}{suf}") for doc in (".pdf", ".docx", ".jpg", ".png", ".txt"))
+                    if suf in risky_exts or double_ext:
+                        tag = "DOUBLE-EXTENSION RISK" if double_ext else suf
+                        flagged.append(f"{cand} [{tag}]")
+                        if len(flagged) >= 30:
+                            break
+                if len(flagged) >= 30:
+                    break
+
+        if not flagged:
+            return FileOpResult(True, "No potentially unsafe script/executable file types detected.", items=[])
+        return FileOpResult(
+            True,
+            f"Detected {len(flagged)} potentially unsafe file(s) (read-only report; nothing modified):\n"
+            + "\n".join(f"- {f}" for f in flagged[:12]),
+            items=flagged,
+        )
 
     def open_approved_item(self, path: str) -> FileOpResult:
         """Open a verified file or folder strictly inside user-approved directories."""

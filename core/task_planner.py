@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ai.conversation import ConversationBuffer
 from ai.gemini_client import GeminiClient
 from ai.prompts import build_assistant_system_prompt, build_planner_prompt
+from core.context_manager import ContextManager
 from core.intent_parser import IntentParser, strip_wake_prefix
 from core.nexus_events import NexusEventBus
 from core.permissions import PermissionManager
@@ -46,6 +47,7 @@ class TaskPlanner:
         user_title: str = "sir",
         security_monitor: Optional[SecurityMonitor] = None,
         event_bus: Optional[NexusEventBus] = None,
+        context_manager: Optional[ContextManager] = None,
     ) -> None:
         self._parser = intent_parser
         self._tools = tool_manager
@@ -55,6 +57,7 @@ class TaskPlanner:
         self._user_title = user_title
         self._monitor = security_monitor
         self._bus = event_bus
+        self.context = context_manager or ContextManager()
 
     def handle_instruction(
         self,
@@ -125,7 +128,9 @@ class TaskPlanner:
 
         try:
             memory_ctx = self._memory.build_context_summary()
-            plan, planner_err = self._try_ai_tool_plan(strip_wake_prefix(cleaned), memory_ctx)
+            ctx_summary = self.context.summarize_for_planner()
+            combined_ctx = f"{memory_ctx}\nSession working context: {ctx_summary}" if ctx_summary else memory_ctx
+            plan, planner_err = self._try_ai_tool_plan(strip_wake_prefix(cleaned), combined_ctx)
             if planner_err is not None:
                 if self._bus and tid:
                     self._bus.finish_task(tid, ok=False, summary=planner_err, error=planner_err)
@@ -165,7 +170,7 @@ class TaskPlanner:
                     progress_pct=65,
                 )
 
-            system_prompt = build_assistant_system_prompt(user_title=self._user_title, memory_context=memory_ctx)
+            system_prompt = build_assistant_system_prompt(user_title=self._user_title, memory_context=combined_ctx)
             ai_resp = self._gemini.generate(
                 prompt=strip_wake_prefix(cleaned),
                 system_instruction=system_prompt,
@@ -196,6 +201,46 @@ class TaskPlanner:
         from_voice: bool,
         on_state: Optional[Callable[[str], None]],
     ) -> ExecutionOutcome:
+        # Resolve contextual follow-ups deterministically using working session ContextManager
+        if tool_name == "summarize_webpage" and not str(args.get("url", "")).strip():
+            if self.context.last_focus_kind == "document" and self.context.last_document:
+                tool_name = "summarize_document"
+                args = {"path": self.context.last_document}
+        elif tool_name == "study_assist" and not str(args.get("topic_or_path", "")).strip():
+            if self.context.last_document:
+                args = dict(args)
+                args["topic_or_path"] = self.context.last_document
+        elif tool_name == "__context_open_it__":
+            if self.context.last_focus_kind == "webpage" and self.context.last_url:
+                tool_name = "open_website"
+                args = {"url": self.context.last_url}
+            elif self.context.last_document:
+                tool_name = "open_item"
+                args = {"path": self.context.last_document}
+            elif self.context.last_folder:
+                tool_name = "open_item"
+                args = {"path": self.context.last_folder}
+            else:
+                return ExecutionOutcome(reply="What file, folder, or webpage would you like me to open?", ok=False)
+        elif tool_name == "__context_move_files__":
+            if not self.context.last_files:
+                return ExecutionOutcome(reply="I don't know which files to move yet—search for or create them first.", ok=False)
+            if not self.context.last_folder:
+                return ExecutionOutcome(reply="Which destination folder should I move those files into?", ok=False)
+            from pathlib import Path
+
+            moved_msgs: List[str] = []
+            used_list: List[str] = []
+            for src in self.context.last_files[:10]:
+                dst = str(Path(self.context.last_folder) / Path(src).name)
+                r = self._tools.execute("move_item", {"source": src, "destination": dst}, instruction=instruction)
+                used_list.append("move_item")
+                moved_msgs.append(r.message)
+                self.context.record_tool_result("move_item", {"source": src, "destination": dst}, r)
+                if not r.ok:
+                    return ExecutionOutcome(reply=r.message, used_tools=used_list, tool_results=[r], ok=False)
+            return ExecutionOutcome(reply="\n".join(moved_msgs), used_tools=used_list, ok=True)
+
         _SKIP_BUS_TRACKING = {"minimize_assistant", "show_assistant", "lock_session", "task_control"}
         tid: Optional[str] = None
         cancel_ev: Optional[threading.Event] = None
@@ -249,6 +294,8 @@ class TaskPlanner:
             if self._bus and tid:
                 self._bus.finish_task(tid, ok=False, summary=err, error=err)
             return ExecutionOutcome(reply=err, used_tools=[tool_name], ok=False)
+
+        self.context.record_tool_result(tool_name, args, res)
 
         if self._bus and tid:
             cancelled = bool(cancel_ev and cancel_ev.is_set())
@@ -307,7 +354,7 @@ class TaskPlanner:
                 progress_pct=35,
             )
 
-        for raw_step in steps[:5]:
+        for raw_step in steps[:8]:
             if not isinstance(raw_step, dict):
                 if self._bus and tid:
                     self._bus.finish_task(tid, ok=False, error="Malformed AI step.")
@@ -337,8 +384,8 @@ class TaskPlanner:
 
         results: List[ToolResult] = []
         used: List[str] = []
-        total_steps = max(1, len(steps[:5]))
-        for idx, raw_step in enumerate(steps[:5]):
+        total_steps = max(1, len(steps[:8]))
+        for idx, raw_step in enumerate(steps[:8]):
             if cancel_ev and cancel_ev.is_set():
                 if self._bus and tid:
                     self._bus.finish_task(tid, ok=False, summary="Cancelled by user.", cancelled=True)
@@ -362,6 +409,7 @@ class TaskPlanner:
                 instruction=original_instruction,
                 cancel_event=cancel_ev,
             )
+            self.context.record_tool_result(tool_name, clean_args, res)
             results.append(res)
             used.append(tool_name)
             if not res.ok:

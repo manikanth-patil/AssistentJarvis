@@ -78,6 +78,39 @@ class LocalCalendarManager:
         lines = [f"- {e.start.strftime('%Y-%m-%d %I:%M %p').lstrip('0')}: {e.summary}" for e in events[:15]]
         return True, "Upcoming calendar events:\n" + "\n".join(lines), events
 
+    def find_available_slots(self, target_date_text: str = "today", duration_minutes: int = 30) -> tuple[bool, str, List[str]]:
+        """Identify conflict-free workday slots (09:00-18:00) around existing calendar events."""
+        raw = target_date_text.strip().lower()
+        today = datetime.date.today()
+        if raw in {"", "today"}:
+            day = today
+        elif raw == "tomorrow":
+            day = today + datetime.timedelta(days=1)
+        else:
+            parsed = self._parse_event_datetime(target_date_text)
+            day = parsed.date() if parsed is not None else today
+
+        ok, msg, events = self.list_events(target_date=day)
+        if not ok:
+            return False, msg, []
+
+        dur = datetime.timedelta(minutes=max(15, min(240, int(duration_minutes))))
+        cursor = datetime.datetime.combine(day, datetime.time(9, 0))
+        end_of_day = datetime.datetime.combine(day, datetime.time(18, 0))
+        slots: List[str] = []
+
+        for ev in sorted(events, key=lambda e: e.start):
+            if ev.start > cursor and (ev.start - cursor) >= dur:
+                slots.append(f"{cursor.strftime('%I:%M %p').lstrip('0')} - {ev.start.strftime('%I:%M %p').lstrip('0')}")
+            if ev.end > cursor:
+                cursor = ev.end
+        if end_of_day > cursor and (end_of_day - cursor) >= dur:
+            slots.append(f"{cursor.strftime('%I:%M %p').lstrip('0')} - {end_of_day.strftime('%I:%M %p').lstrip('0')}")
+
+        if not slots:
+            return True, f"No free {int(dur.total_seconds() // 60)}-minute slots available between 9:00 AM and 6:00 PM on {day}.", []
+        return True, f"Available slots on {day.strftime('%A, %b %d')}:\n" + "\n".join(f"- {s}" for s in slots), slots
+
     def add_event(self, summary: str, start_time_text: str, duration_minutes: int = 30) -> tuple[bool, str]:
         """Append a verified VEVENT to jarvis_schedule.ics after confirmation."""
         cleaned = " ".join(summary.strip().split())

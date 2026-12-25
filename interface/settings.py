@@ -314,6 +314,21 @@ class SettingsDialog(QDialog):
         self._reduce_motion_check.setChecked(rm)
         perf_row.addWidget(self._reduce_motion_check)
         sys_layout.addLayout(perf_row)
+
+        gfx_row = QHBoxLayout()
+        gfx_row.addWidget(QLabel("3D Graphics Quality:"))
+        self._gfx_combo = QComboBox()
+        self._gfx_combo.addItems(["Low", "Medium", "High", "Ultra"])
+        self._gfx_combo.setCurrentText(getattr(settings, "graphics_quality", "High") or "High")
+        gfx_row.addWidget(self._gfx_combo, 1)
+        self._opengl_check = QCheckBox("GPU OpenGL")
+        self._opengl_check.setChecked(bool(getattr(settings, "use_gpu_opengl", True)))
+        gfx_row.addWidget(self._opengl_check)
+        self._immersive_check = QCheckBox("Start Immersive")
+        self._immersive_check.setChecked(bool(getattr(settings, "immersive_mode", False)))
+        gfx_row.addWidget(self._immersive_check)
+        sys_layout.addLayout(gfx_row)
+
         sys_tab_lay.addWidget(sys_group)
         sys_tab_lay.addStretch(1)
         tabs.addTab(sys_tab, "Files & HUD")
@@ -487,6 +502,9 @@ class SettingsDialog(QDialog):
             windows_hello_enabled=self._hello_check.isChecked(),
             require_pin_for_restricted=self._req_pin_check.isChecked(),
             performance_mode=self._perf_combo.currentText(),
+            graphics_quality=self._gfx_combo.currentText() or "High",
+            use_gpu_opengl=self._opengl_check.isChecked(),
+            immersive_mode=self._immersive_check.isChecked(),
             reduce_motion=self._reduce_motion_check.isChecked(),
             camera_id=str(self._cam_combo.currentData() or ""),
             gesture_profile=self._gesture_profile_combo.currentText() or "default",

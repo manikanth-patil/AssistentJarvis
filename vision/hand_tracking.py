@@ -46,25 +46,33 @@ class HandTracker:
         model_path: Path = DEFAULT_LANDMARK_MODEL,
         detector: Optional[Callable[[np.ndarray], List[DetectedHand]]] = None,
         prefer_backend: str = "auto",
+        prefer_onnx: Optional[bool] = None,
     ) -> None:
         self._model_path = Path(model_path)
         self._custom_detector = detector
         self._prefer_backend = prefer_backend
+        self._prefer_onnx = prefer_onnx
         self._onnx_session = None
         self._mp_hands = None
         self.active_backend, self.supports_full_landmarks = self._init_backend()
+
+    @property
+    def backend_name(self) -> str:
+        """Truthful active backend identifier."""
+        return self.active_backend
 
     def _init_backend(self) -> tuple[str, bool]:
         if self._custom_detector is not None:
             return "custom", True
 
-        if self._prefer_backend in {"auto", "onnx"} and self._model_path.exists():
+        allow_onnx = (self._prefer_backend in {"auto", "onnx"}) and (self._prefer_onnx is not False)
+        if allow_onnx and self._model_path.exists():
             try:
                 import onnxruntime as ort
 
                 self._onnx_session = ort.InferenceSession(str(self._model_path), providers=["CPUExecutionProvider"])
                 logger.info("HandTracker initialized with native ARM64 ONNX Runtime (%s)", self._model_path.name)
-                return "onnxruntime", True
+                return "onnx_hand_landmark", True
             except Exception as exc:
                 logger.warning("ONNX hand model load failed (%s): %s", self._model_path, exc)
 
@@ -79,7 +87,7 @@ class HandTracker:
                     min_tracking_confidence=0.60,
                 )
                 logger.info("HandTracker initialized with MediaPipe Hands.")
-                return "mediapipe", True
+                return "mediapipe_hands", True
             except Exception as exc:
                 logger.debug("MediaPipe unavailable (%s); using local numpy ARM64 fallback.", exc)
 
@@ -146,7 +154,7 @@ class HandTracker:
                     center_x=cx,
                     center_y=cy,
                     has_full_landmarks=True,
-                    backend="onnxruntime",
+                    backend="onnx_hand_landmark",
                 )
             ]
         except Exception as exc:
@@ -174,7 +182,7 @@ class HandTracker:
                     center_x=float(np.mean([p.x for p in pts])),
                     center_y=float(np.mean([p.y for p in pts])),
                     has_full_landmarks=True,
-                    backend="mediapipe",
+                    backend="mediapipe_hands",
                 )
             )
         return hands_out

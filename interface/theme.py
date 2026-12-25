@@ -43,7 +43,8 @@ def _hex_rgba(hex_color: str, alpha: float) -> str:
     if len(h) != 6:
         return hex_color
     r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+    a255 = max(0, min(255, int(round(alpha * 255))))
+    return f"rgba({r}, {g}, {b}, {a255})"
 
 
 def hud_button_qss(bg: str, accent: str, theme: HudTheme = THEME) -> str:

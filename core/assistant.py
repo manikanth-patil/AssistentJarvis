@@ -18,6 +18,7 @@ from automation.windows_control import WindowsController
 from config.settings import ConfigManager, JarvisSettings
 from core.auth import AuthRequest, PinAuthManager
 from core.automation_engine import AutomationEngine
+from core.context_manager import ContextManager
 from core.intent_parser import IntentParser, strip_wake_prefix
 from core.nexus_events import NexusEventBus
 from core.permissions import PermissionManager, PermissionRequest
@@ -225,8 +226,11 @@ class JarvisAssistant:
             speech_recognizer=self.stt,
             on_mic_pause=self.pause_listening,
             gesture_controller=self.gesture,
+            system_monitor_service=self.system_monitor,
+            on_ui_mode_change=self._emit_ui_mode_change,
         )
         self.workflow_engine = WorkflowEngine(tool_manager=self.tools, event_bus=self.event_bus)
+        self.context = ContextManager()
         self.planner = TaskPlanner(
             intent_parser=IntentParser(),
             tool_manager=self.tools,
@@ -236,6 +240,7 @@ class JarvisAssistant:
             user_title=self.settings.user_title,
             security_monitor=self.security_monitor,
             event_bus=self.event_bus,
+            context_manager=self.context,
         )
 
         self._state = "IDLE"
@@ -245,6 +250,7 @@ class JarvisAssistant:
         self._status_note_listener: Optional[Callable[[str], None]] = None
         self._rms_listener: Optional[Callable[[float], None]] = None
         self._visibility_listener: Optional[Callable[[bool], None]] = None
+        self._ui_mode_listener: Optional[Callable[[str], None]] = None
 
     def _load_recent_history_into_buffer(self) -> None:
         for msg in self.memory.get_recent_messages(limit=16):
@@ -260,6 +266,7 @@ class JarvisAssistant:
         on_auth_challenge: Optional[Callable[[AuthRequest], Optional[str]]] = None,
         on_visibility_change: Optional[Callable[[bool], None]] = None,
         on_gesture_status: Optional[Callable[[GestureControllerStatus], None]] = None,
+        on_ui_mode_change: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Attach UI observers, confirmation prompt, visibility control, and PIN challenge handler."""
         self._state_listener = on_state
@@ -268,6 +275,8 @@ class JarvisAssistant:
         self._rms_listener = on_rms
         if on_visibility_change is not None:
             self._visibility_listener = on_visibility_change
+        if on_ui_mode_change is not None:
+            self._ui_mode_listener = on_ui_mode_change
         if on_confirmer is not None:
             self.permissions.set_confirmer(on_confirmer)
         if on_auth_challenge is not None:
@@ -278,6 +287,10 @@ class JarvisAssistant:
     def _emit_visibility_change(self, show: bool) -> None:
         if self._visibility_listener:
             self._visibility_listener(show)
+
+    def _emit_ui_mode_change(self, mode: str) -> None:
+        if self._ui_mode_listener:
+            self._ui_mode_listener(mode)
 
     def authenticate_session_once(self, reason: str = "Unlock JARVIS Desktop session") -> tuple[bool, str]:
         """Prompt for PIN once on startup/session begin without affecting subsequent normal commands."""
@@ -511,7 +524,7 @@ class JarvisAssistant:
             if from_wake_word:
                 ack_done = threading.Event()
                 self._set_state("SPEAKING")
-                wake_ack = "Yes, how can I help?"
+                wake_ack = f"Yes, {self.settings.user_title or 'sir'}?"
                 self._emit_message("assistant", wake_ack)
                 self.tts.speak(wake_ack, on_done=ack_done.set, interrupt=True)
                 ack_done.wait(timeout=3.5)

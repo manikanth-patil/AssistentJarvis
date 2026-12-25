@@ -183,9 +183,21 @@ class PermissionManager:
 
         # DANGEROUS / CONFIRM_REQUIRED tier: requires active unlocked session + explicit user confirmation.
         if self._auth is not None:
+            fresh_required = bool(self.require_fresh_auth_for_dangerous)
+            # If the user already verified/configured the session within TTL and no secondary PIN prompt
+            # callback is attached (while interactive confirmation is attached), reuse the recent session
+            # so explicit confirmation can still run instead of failing before confirmation.
+            if (
+                fresh_required
+                and self._confirmer is not None
+                and getattr(self._auth, "_challenge_handler", None) is None
+                and self._auth.is_session_unlocked()
+                and self._auth.has_recent_reauth()
+            ):
+                fresh_required = False
             auth_res = self._auth.require_authentication(
                 reason=f"Confirm session for {action_name}",
-                force_fresh=self.require_fresh_auth_for_dangerous,
+                force_fresh=fresh_required,
                 allow_windows_hello=True,
             )
             if not auth_res.ok:

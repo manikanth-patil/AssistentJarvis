@@ -71,6 +71,10 @@ _APP_CATALOG: Dict[str, Dict[str, object]] = {
 _ALIASES: Dict[str, str] = {
     "google chrome": "chrome",
     "browser": "chrome",
+    "my browser": "chrome",
+    "the browser": "chrome",
+    "web browser": "chrome",
+    "internet browser": "chrome",
     "microsoft edge": "edge",
     "visual studio code": "vscode",
     "vs code": "vscode",
@@ -142,7 +146,17 @@ def _normalize_app_name(app_name: str) -> str:
     cleaned = " ".join(app_name.strip().lower().split())
     if cleaned in _APP_CATALOG:
         return cleaned
-    return _ALIASES.get(cleaned, cleaned)
+    if cleaned in _ALIASES:
+        return _ALIASES[cleaned]
+    for prefix in ("my ", "the "):
+        if cleaned.startswith(prefix):
+            stripped = cleaned[len(prefix) :].strip()
+            if stripped in _APP_CATALOG:
+                return stripped
+            if stripped in _ALIASES:
+                return _ALIASES[stripped]
+            return stripped
+    return cleaned
 
 
 def _is_blocked_name(name: str) -> bool:
@@ -249,6 +263,11 @@ class ApplicationController:
             safe_args.append(s)
 
         key = _normalize_app_name(app_name)
+        if _is_blocked_name(key):
+            return AppActionResult(
+                False,
+                f"Launching system shell or administrative tool '{app_name.strip()}' is blocked by security policy.",
+            )
         spec = _APP_CATALOG.get(key)
         display_name = str(spec["display"]) if spec else app_name.strip()
 
@@ -359,6 +378,11 @@ class ApplicationController:
             return AppActionResult(False, f"Closing critical Windows or shell process '{app_name.strip()}' is blocked.")
 
         key = _normalize_app_name(app_name)
+        if _is_blocked_name(key):
+            return AppActionResult(
+                False,
+                f"Launching system shell or administrative tool '{app_name.strip()}' is blocked by security policy.",
+            )
         spec = _APP_CATALOG.get(key)
         candidates: List[str] = []
         if spec and "process_names" in spec:

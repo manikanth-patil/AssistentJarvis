@@ -107,6 +107,19 @@ _EXPECTED_TOOL_SCHEMAS: Dict[str, Dict[str, type]] = {
     "prepare_git_commit": {"project_name": str},
     "routine_manage": {"action": str, "name": str, "steps": str},
     "gesture_control": {"action": str, "profile": str, "mouse_enabled": bool, "camera_id": str},
+    "open_latest_file": {"extension": str, "search_root": str, "open_now": bool},
+    "open_project_folder": {"project_name": str},
+    "compose_email_draft": {"to": str, "subject": str, "body": str, "open_client": bool},
+    "system_performance": {"focus": str},
+    "transform_clipboard": {"mode": str, "question": str},
+    "find_files_filtered": {"query": str, "extension": str, "modified_within_days": int, "min_size_mb": float, "search_root": str},
+    "preview_organize_folder": {"path": str},
+    "folder_summary": {"path": str},
+    "create_backup": {"source": str, "backup_root": str},
+    "scan_unsafe_files": {"path": str},
+    "study_assist": {"mode": str, "topic_or_path": str, "count": int},
+    "email_inbox": {"action": str, "query": str, "to": str, "subject": str, "body": str, "provider": str},
+    "ui_mode_control": {"mode": str},
 }
 
 _REQUIRED_ARGS: Dict[str, Iterable[str]] = {
@@ -161,6 +174,13 @@ _REQUIRED_ARGS: Dict[str, Iterable[str]] = {
     "find_project_symbol": ("symbol",),
     "routine_manage": ("action",),
     "gesture_control": ("action",),
+    "compose_email_draft": ("subject",),
+    "preview_organize_folder": ("path",),
+    "folder_summary": ("path",),
+    "create_backup": ("source",),
+    "study_assist": ("mode",),
+    "email_inbox": ("action",),
+    "ui_mode_control": ("mode",),
 }
 
 

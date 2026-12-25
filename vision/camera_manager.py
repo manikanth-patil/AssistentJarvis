@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
@@ -72,21 +73,24 @@ class CameraManager:
         if self._device_enumerator is not None:
             return self._device_enumerator()
 
-        # Primary ARM64 backend: QtMultimedia (Windows Media Foundation)
+        # Primary ARM64 backend: QtMultimedia when an active QCoreApplication exists (prevents Qt warnings in headless tests)
         try:
-            from PySide6.QtMultimedia import QMediaDevices
+            from PySide6.QtCore import QCoreApplication
 
-            devs = QMediaDevices.videoInputs()
-            if devs:
-                return [
-                    CameraDeviceInfo(
-                        index=idx,
-                        device_id=bytes(d.id()).decode("utf-8", errors="ignore") or str(idx),
-                        name=str(d.description() or f"Camera {idx}"),
-                        backend="qt_multimedia",
-                    )
-                    for idx, d in enumerate(devs)
-                ]
+            if QCoreApplication.instance() is not None:
+                from PySide6.QtMultimedia import QMediaDevices
+
+                devs = QMediaDevices.videoInputs()
+                if devs:
+                    return [
+                        CameraDeviceInfo(
+                            index=idx,
+                            device_id=bytes(d.id()).decode("utf-8", errors="ignore") or str(idx),
+                            name=str(d.description() or f"Camera {idx}"),
+                            backend="qt_multimedia",
+                        )
+                        for idx, d in enumerate(devs)
+                    ]
         except Exception as exc:
             logger.debug("QtMultimedia camera enumeration unavailable: %s", exc)
 
@@ -102,9 +106,55 @@ class CameraManager:
                         found.append(CameraDeviceInfo(index=idx, device_id=str(idx), name=f"Camera {idx}", backend="opencv"))
                 finally:
                     cap.release()
-            return found
+            if found:
+                return found
         except Exception:
-            return []
+            pass
+
+        # Headless Windows PnP registry enumeration (avoids Qt QCoreApplication warnings when Qt is not started)
+        if os.name == "nt":
+            return self._list_windows_pnp_cameras()
+        return []
+
+    @staticmethod
+    def _list_windows_pnp_cameras() -> List[CameraDeviceInfo]:
+        found: List[CameraDeviceInfo] = []
+        try:
+            import winreg
+
+            guid_path = r"SYSTEM\CurrentControlSet\Control\DeviceClasses\{e5323777-f976-4f5b-9b55-b94699c46e44}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, guid_path) as root:
+                idx = 0
+                while True:
+                    try:
+                        subname = winreg.EnumKey(root, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root, f"{subname}\\#\\Control") as ctrl:
+                            linked, _ = winreg.QueryValueEx(ctrl, "Linked")
+                            if not linked:
+                                continue
+                    except OSError:
+                        continue
+                    friendly = ""
+                    try:
+                        with winreg.OpenKey(root, f"{subname}\\#\\Device Parameters") as dp:
+                            friendly, _ = winreg.QueryValueEx(dp, "FriendlyName")
+                    except OSError:
+                        friendly = f"Windows Camera {len(found)}"
+                    found.append(
+                        CameraDeviceInfo(
+                            index=len(found),
+                            device_id=subname,
+                            name=str(friendly or f"Windows Camera {len(found)}"),
+                            backend="qt_multimedia",
+                        )
+                    )
+        except Exception:
+            pass
+        return found
 
     def select_camera(self, device_id_or_name: str) -> Tuple[bool, str]:
         """Select preferred camera by index, id, or partial name."""
@@ -128,7 +178,7 @@ class CameraManager:
 
         cameras = self.list_cameras()
         if not cameras and self._frame_provider is None:
-            err = "No camera device found. Check that your webcam is connected and enabled in Windows Privacy Settings."
+            err = "No local camera device found. Check that your webcam is connected and enabled in Windows Privacy Settings."
             with self._lock:
                 self._last_error = err
             return False, err

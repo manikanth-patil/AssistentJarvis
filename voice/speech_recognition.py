@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -85,10 +86,55 @@ class SpeechRecognizer:
     @staticmethod
     def interpret_yes_no(text: str) -> Optional[bool]:
         """Parse natural spoken confirmation ('yes', 'confirm', 'go ahead' vs 'no', 'cancel')."""
-        norm = text.strip().lower().strip(" .!?,")
-        if norm in {"yes", "yeah", "yep", "confirm", "confirmed", "approve", "do it", "go ahead", "proceed", "ok", "okay"}:
+        cleaned = " ".join(re.sub(r"[,;.!?]+", " ", text.lower()).split())
+        if not cleaned:
+            return None
+        yes_phrases = {
+            "yes",
+            "yeah",
+            "yep",
+            "sure",
+            "confirm",
+            "confirmed",
+            "approve",
+            "approved",
+            "do it",
+            "go ahead",
+            "proceed",
+            "ok",
+            "okay",
+            "yes please",
+            "yes go ahead",
+            "yes do it",
+            "yes confirm",
+            "yes proceed",
+            "yeah go ahead",
+            "ok go ahead",
+            "okay go ahead",
+            "sure go ahead",
+        }
+        no_phrases = {
+            "no",
+            "nope",
+            "cancel",
+            "stop",
+            "abort",
+            "deny",
+            "don't",
+            "do not",
+            "no cancel",
+            "no thanks",
+            "no thank you",
+            "no stop",
+            "no abort",
+            "no don't",
+            "no do not",
+            "cancel that",
+            "stop it",
+        }
+        if cleaned in yes_phrases:
             return True
-        if norm in {"no", "nope", "cancel", "stop", "abort", "deny", "don't", "do not"}:
+        if cleaned in no_phrases:
             return False
         return None
 

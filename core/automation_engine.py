@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -22,12 +23,15 @@ logger = logging.getLogger("jarvis.core.automation_engine")
 
 @dataclass
 class ReminderItem:
-    """Active countdown reminder."""
+    """Active one-time or repeating reminder persisted across restarts."""
 
     reminder_id: str
     message: str
     due_at: str
     seconds: int
+    due_epoch: float = 0.0
+    repeat_seconds: Optional[int] = None
+    category: str = "general"
 
 
 @dataclass
@@ -60,6 +64,8 @@ class AutomationEngine:
         security_monitor: Optional[SecurityMonitor] = None,
         on_reminder_fire: Optional[Callable[[str], None]] = None,
         routines_file: Path = DATA_DIR / "routines.json",
+        reminders_file: Path = DATA_DIR / "reminders.json",
+        quiet_hours: Optional[tuple[int, int]] = None,
     ) -> None:
         self._windows = windows
         self._apps = apps
@@ -68,11 +74,60 @@ class AutomationEngine:
         self._on_reminder_fire = on_reminder_fire
         self._routines_file = Path(routines_file)
         self._routines_file.parent.mkdir(parents=True, exist_ok=True)
+        self._reminders_file = Path(reminders_file)
+        self._reminders_file.parent.mkdir(parents=True, exist_ok=True)
+        self._quiet_hours = quiet_hours
         self._on_stop_system_audio: Optional[Callable[[], None]] = None
 
         self._lock = threading.Lock()
         self._timers: Dict[str, threading.Timer] = {}
         self._items: Dict[str, ReminderItem] = {}
+        self._restore_persisted_reminders()
+
+    def set_quiet_hours(self, start_hour: Optional[int], end_hour: Optional[int]) -> None:
+        if start_hour is None or end_hour is None:
+            self._quiet_hours = None
+            return
+        self._quiet_hours = (int(start_hour) % 24, int(end_hour) % 24)
+
+    def is_quiet_hour_now(self, now: Optional[datetime.datetime] = None) -> bool:
+        if self._quiet_hours is None:
+            return False
+        s, e = self._quiet_hours
+        h = (now or datetime.datetime.now()).hour
+        if s <= e:
+            return s <= h < e
+        return h >= s or h < e
+
+    def _save_persisted_reminders(self) -> None:
+        try:
+            with self._lock:
+                payload = [asdict(it) for it in self._items.values()]
+            self._reminders_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            logger.debug("Could not persist reminders", exc_info=True)
+
+    def _restore_persisted_reminders(self) -> None:
+        if not self._reminders_file.exists():
+            return
+        try:
+            raw = json.loads(self._reminders_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                return
+            now_ts = time.time()
+            for entry in raw:
+                if not isinstance(entry, dict) or not entry.get("message"):
+                    continue
+                due_ts = float(entry.get("due_epoch", 0.0))
+                rem_secs = max(1, int(due_ts - now_ts)) if due_ts > now_ts else 1
+                self.schedule_reminder(
+                    seconds=rem_secs,
+                    message=str(entry["message"]),
+                    repeat_seconds=entry.get("repeat_seconds"),
+                    category=str(entry.get("category", "general")),
+                )
+        except Exception:
+            logger.debug("Could not restore reminders", exc_info=True)
 
     def set_reminder_callback(self, callback: Callable[[str], None]) -> None:
         self._on_reminder_fire = callback
@@ -142,37 +197,58 @@ class AutomationEngine:
                 return r
         return None
 
-    def schedule_reminder(self, seconds: int, message: str) -> RoutineResult:
-        """Schedule a countdown timer between 1s and 24h without blocking the caller."""
+    def schedule_reminder(
+        self,
+        seconds: int,
+        message: str,
+        repeat_seconds: Optional[int] = None,
+        category: str = "general",
+    ) -> RoutineResult:
+        """Schedule a persisted one-time or repeating countdown timer without blocking."""
         cleaned = message.strip()
         if not cleaned:
             return RoutineResult(False, "Provide reminder text.", "set_reminder")
-        clamped = max(1, min(int(seconds), 86400))
+        clamped = max(1, min(int(seconds), 604800))
         rid = uuid.uuid4().hex[:8]
+        due_epoch = time.time() + clamped
         due = (datetime.datetime.now() + datetime.timedelta(seconds=clamped)).strftime("%I:%M:%S %p")
+        rep = max(5, min(int(repeat_seconds), 604800)) if repeat_seconds else None
 
         def _fire() -> None:
             with self._lock:
                 self._timers.pop(rid, None)
                 self._items.pop(rid, None)
+            self._save_persisted_reminders()
             if self._monitor and self._monitor.is_emergency_stopped():
                 return
-            logger.info("Reminder triggered (%s): %s", rid, cleaned)
-            if self._on_reminder_fire is not None:
+            logger.info("Reminder triggered (%s, cat=%s): %s", rid, category, cleaned)
+            if self._on_reminder_fire is not None and not self.is_quiet_hour_now():
                 try:
                     self._on_reminder_fire(cleaned)
                 except Exception:
                     logger.exception("Reminder delivery callback failed.")
+            if rep is not None:
+                self.schedule_reminder(rep, cleaned, repeat_seconds=rep, category=category)
 
         timer = threading.Timer(float(clamped), _fire)
         timer.daemon = True
         with self._lock:
             self._timers[rid] = timer
-            self._items[rid] = ReminderItem(reminder_id=rid, message=cleaned, due_at=due, seconds=clamped)
+            self._items[rid] = ReminderItem(
+                reminder_id=rid,
+                message=cleaned,
+                due_at=due,
+                seconds=clamped,
+                due_epoch=due_epoch,
+                repeat_seconds=rep,
+                category=category,
+            )
+        self._save_persisted_reminders()
         timer.start()
 
         human = f"{clamped} second(s)" if clamped < 60 else f"{clamped // 60} minute(s)"
-        return RoutineResult(True, f"Reminder set for {human} (due {due}): {cleaned}.", "set_reminder")
+        rep_note = " (repeating)" if rep else ""
+        return RoutineResult(True, f"Saved and scheduled reminder{rep_note} for {human} (due {due}): {cleaned}.", "set_reminder")
 
     def schedule_clock_alarm(self, time_text: str, message: str = "Alarm") -> RoutineResult:
         """Schedule an alarm for a clock time (e.g., '7:30 AM' or '18:45') using local system time."""
@@ -222,6 +298,7 @@ class AutomationEngine:
                 t.cancel()
             except Exception:
                 pass
+        self._save_persisted_reminders()
         return count
 
     def run_routine(self, routine_name: str, project_name: str = "") -> RoutineResult:
@@ -271,6 +348,19 @@ class AutomationEngine:
             tmr = self.schedule_reminder(25 * 60, "Study Pomodoro session complete")
             notes.append(tmr.message)
             return RoutineResult(True, "Study mode active:\n- " + "\n- ".join(notes), "study_mode")
+
+        if norm in {"meeting_mode", "meeting", "call_mode"}:
+            self.set_quiet_hours(0, 0)
+            rems = self.read_reminders_summary().message
+            return RoutineResult(True, f"Meeting mode active.\n- {rems}\n- Ready to take meeting notes cleanly.", "meeting_mode")
+
+        if norm in {"presentation_mode", "present_mode"}:
+            self.set_quiet_hours(datetime.datetime.now().hour, (datetime.datetime.now().hour + 2) % 24)
+            return RoutineResult(
+                True,
+                "Presentation mode active (temporary 2h quiet notifications). Say 'activate presentation mode' for hand-gesture slide control.",
+                "presentation_mode",
+            )
 
         if norm in {"good_night", "night_mode", "bedtime"}:
             notes = [self.read_reminders_summary().message]

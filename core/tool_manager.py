@@ -14,13 +14,16 @@ from automation.applications import ApplicationController
 from automation.browser import BrowserController
 from automation.calendar_ics import LocalCalendarManager
 from automation.developer_tools import DeveloperTools
+from automation.email_assistant import EmailAssistant
 from automation.files import FileManager
+from automation.study_assistant import StudyAssistant
 from automation.ui_automation import WindowsUiAutomator, is_consequential_control
 from automation.windows_control import WindowsController
 from core.automation_engine import AutomationEngine
 from core.permissions import PermissionLevel, PermissionManager
 from core.prompt_guard import validate_tool_arguments, wrap_untrusted_content
 from core.security_monitor import SecurityMonitor
+from core.system_monitor import SystemMonitorService
 from memory.memory_manager import MemoryManager, contains_sensitive_secret
 
 logger = logging.getLogger("jarvis.core.tool_manager")
@@ -74,6 +77,10 @@ class ToolManager:
         ui_automator: Optional[WindowsUiAutomator] = None,
         calendar_manager: Optional[LocalCalendarManager] = None,
         gesture_controller: Any = None,
+        system_monitor_service: Optional[SystemMonitorService] = None,
+        study_assistant: Optional[StudyAssistant] = None,
+        email_assistant: Optional[EmailAssistant] = None,
+        on_ui_mode_change: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._permissions = permissions
         self._apps = apps
@@ -93,6 +100,18 @@ class ToolManager:
         self._ui = ui_automator or WindowsUiAutomator(windows=windows)
         self._calendar = calendar_manager or LocalCalendarManager(file_manager=files)
         self._gesture = gesture_controller
+        self._on_ui_mode_change = on_ui_mode_change
+        self._sys_mon = system_monitor_service or SystemMonitorService()
+        self._study = study_assistant or StudyAssistant(
+            file_manager=files,
+            memory_manager=memory,
+            gemini_client=gemini_client,
+            security_monitor=security_monitor,
+        )
+        self._email = email_assistant or EmailAssistant(
+            gemini_client=gemini_client,
+            security_monitor=security_monitor,
+        )
         self._automation = automation_engine or AutomationEngine(
             windows=windows,
             apps=apps,
@@ -172,7 +191,11 @@ class ToolManager:
         elif tool_name == "routine_manage" and str(payload.get("action", "")).lower() == "list":
             level = PermissionLevel.SAFE
         elif tool_name == "calendar_events":
-            level = PermissionLevel.SAFE if str(payload.get("action", "")).lower() == "list" else PermissionLevel.DANGEROUS
+            level = PermissionLevel.SAFE if str(payload.get("action", "")).lower() in {"list", "available"} else PermissionLevel.DANGEROUS
+        elif tool_name == "compose_email_draft" and payload.get("open_client"):
+            level = PermissionLevel.DANGEROUS
+        elif tool_name == "email_inbox" and str(payload.get("action", "")).lower() == "send":
+            level = PermissionLevel.DANGEROUS
         elif tool_name == "click_ui_control" and is_consequential_control(str(payload.get("control_name", ""))):
             level = PermissionLevel.DANGEROUS
         elif tool_name == "organize_folder":
@@ -737,6 +760,145 @@ class ToolManager:
         )
         self._register(
             ToolSpec(
+                name="open_latest_file",
+                description="Find and optionally open the newest file matching an extension (e.g. .pdf) in approved folders.",
+                parameters_hint="extension: optional str, search_root: optional str, open_now: optional bool",
+                permission_level=PermissionLevel.NORMAL,
+                handler=lambda a: self._wrap_file(
+                    "open_latest_file",
+                    self._files.find_latest_file(
+                        extension=str(a.get("extension") or ".pdf"),
+                        search_root=a.get("search_root"),
+                        open_now=bool(a.get("open_now", True)),
+                    ),
+                ),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="open_project_folder",
+                description="Open the active or matching approved software project folder in File Explorer.",
+                parameters_hint="project_name: optional str",
+                permission_level=PermissionLevel.NORMAL,
+                handler=self._tool_open_project_folder,
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="compose_email_draft",
+                description="Prepare a local Markdown email draft in approved Documents (never auto-sends mail; opening mail client requires confirmation).",
+                parameters_hint="to: optional str, subject: str, body: optional str, open_client: optional bool",
+                permission_level=PermissionLevel.NORMAL,
+                risk_reason="Opening an external email compose window exposes draft text.",
+                handler=self._tool_compose_email_draft,
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="system_performance",
+                description="Diagnose Windows CPU, RAM, disk, battery, and top memory/CPU processes without killing processes.",
+                parameters_hint="focus: optional 'general'|'slow'|'memory'",
+                permission_level=PermissionLevel.SAFE,
+                handler=lambda a: ToolResult(True, self._sys_mon.diagnose_performance(str(a.get("focus", "general"))), "system_performance"),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="transform_clipboard",
+                description="Summarize, grammar-check, rewrite professionally, extract key info, or turn copied clipboard text into structured notes.",
+                parameters_hint="mode: 'summarize'|'rewrite'|'grammar'|'notes'|'explain_code', question: optional str",
+                permission_level=PermissionLevel.NORMAL,
+                handler=lambda a: self._tool_analyze_clipboard(
+                    mode=str(a.get("mode", "summarize")),
+                    question=str(a.get("question", "")),
+                ),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="find_files_filtered",
+                description="Search approved directories filtering by keyword, extension, modified_within_days, and min_size_mb.",
+                parameters_hint="query: optional str, extension: optional str, modified_within_days: optional int, min_size_mb: optional float, search_root: optional str",
+                permission_level=PermissionLevel.SAFE,
+                handler=lambda a: self._wrap_file(
+                    "find_files_filtered",
+                    self._files.find_files_filtered(
+                        query=str(a.get("query", "")),
+                        extension=str(a.get("extension", "")),
+                        modified_within_days=a.get("modified_within_days"),
+                        min_size_mb=a.get("min_size_mb"),
+                        search_root=a.get("search_root"),
+                    ),
+                ),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="preview_organize_folder",
+                description="Preview proposed file categorization moves for an approved folder without changing files.",
+                parameters_hint="path: str",
+                permission_level=PermissionLevel.SAFE,
+                handler=lambda a: self._wrap_file("preview_organize_folder", self._files.preview_organize_folder(str(a.get("path", "")))),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="folder_summary",
+                description="Summarize file counts, size breakdown, categories, and duplicates for an approved folder.",
+                parameters_hint="path: str",
+                permission_level=PermissionLevel.SAFE,
+                handler=lambda a: self._wrap_file("folder_summary", self._files.summarize_folder(str(a.get("path", "")))),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="create_backup",
+                description="Create and verify a timestamped backup copy inside approved Backups/.",
+                parameters_hint="source: str, backup_root: optional str",
+                permission_level=PermissionLevel.NORMAL,
+                handler=lambda a: self._wrap_file(
+                    "create_backup",
+                    self._files.create_verified_backup(str(a.get("source", "")), a.get("backup_root")),
+                ),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="scan_unsafe_files",
+                description="Scan approved folders read-only for risky executable, script, or double-extension filenames.",
+                parameters_hint="path: optional str",
+                permission_level=PermissionLevel.SAFE,
+                handler=lambda a: self._wrap_file("scan_unsafe_files", self._files.scan_unsafe_file_types(a.get("path"))),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="study_assist",
+                description="Study assistant: explain code line by line, viva questions, MCQs, revision notes, study plans, and study tasks grounded in documents.",
+                parameters_hint="mode: 'viva_questions'|'mcq'|'revision_notes'|'summarize_chapter'|'explain_code_lines'|'practice'|'study_plan'|'complete_task', topic_or_path: optional str, count: optional int",
+                permission_level=PermissionLevel.NORMAL,
+                handler=lambda a: self._wrap_file(
+                    "study_assist",
+                    self._study.run_study_task(
+                        mode=str(a.get("mode", "revision_notes")),
+                        path_or_topic=str(a.get("topic_or_path", "")),
+                        count=int(a.get("count", 10)),
+                    ),
+                ),
+            )
+        )
+        self._register(
+            ToolSpec(
+                name="email_inbox",
+                description="Search or summarize OAuth-connected Gmail/Outlook inbox, extract deadlines, or send after explicit confirmation.",
+                parameters_hint="action: 'search'|'summarize'|'send', query: optional str, to: optional str, subject: optional str, body: optional str, provider: optional str",
+                permission_level=PermissionLevel.NORMAL,
+                risk_reason="Sending an email dispatches external correspondence on your behalf.",
+                handler=self._tool_email_inbox,
+            )
+        )
+        self._register(
+            ToolSpec(
                 name="search_file_contents",
                 description="Search inside approved text/source documents for a phrase.",
                 parameters_hint="query: str, search_root: optional str",
@@ -1095,6 +1257,15 @@ class ToolManager:
                 ),
             )
         )
+        self._register(
+            ToolSpec(
+                name="ui_mode_control",
+                description="Switch JARVIS 3D HUD between 'immersive' fullscreen holographic mode and 'floating' compact mode.",
+                parameters_hint="mode: 'immersive'|'floating'|'toggle'",
+                permission_level=PermissionLevel.SAFE,
+                handler=self._tool_ui_mode_control,
+            )
+        )
 
     def _wrap_simple(self, tool_name: str, res: Any) -> ToolResult:
         return ToolResult(ok=bool(res.ok), message=str(res.message), tool_name=tool_name, verified=bool(res.ok))
@@ -1326,8 +1497,48 @@ class ToolManager:
             max_output_tokens=800,
         )
         if ai.ok:
-            return ToolResult(True, ai.text, "summarize_document")
-        return ToolResult(True, f"Document loaded (AI unavailable: {ai.error_message}):\n{doc.content[:900]}", "summarize_document")
+            return ToolResult(True, ai.text, "summarize_document", data={"path": doc.path})
+        return ToolResult(True, f"Document loaded (AI unavailable: {ai.error_message}):\n{doc.content[:900]}", "summarize_document", data={"path": doc.path})
+
+    def _tool_open_project_folder(self, args: Dict[str, Any]) -> ToolResult:
+        hint = str(args.get("project_name", "")).strip()
+        root = self._dev_tools._resolve_target_project(hint)
+        if root is None:
+            return ToolResult(False, "No approved project directory found. Check Settings -> Approved/Project Folders.", "open_project_folder", False)
+        res = self._files.open_approved_item(str(root))
+        return ToolResult(ok=res.ok, message=res.message, tool_name="open_project_folder", verified=res.ok, data={"path": str(root)})
+
+    def _tool_compose_email_draft(self, args: Dict[str, Any]) -> ToolResult:
+        import urllib.parse
+        import webbrowser
+
+        to_addr = " ".join(str(args.get("to", "")).strip().split())
+        subject = " ".join(str(args.get("subject", "Draft")).strip().split()) or "Draft"
+        body = str(args.get("body", "")).strip() or "(Draft body — review and customize before sending.)"
+        if contains_sensitive_secret(subject + "\n" + body):
+            return ToolResult(False, "Email draft appears to contain secrets/credentials—blocked.", "compose_email_draft", False)
+
+        roots = self._files._get_approved_roots()
+        if not roots:
+            return ToolResult(False, "No approved folder is available for saving email drafts.", "compose_email_draft", False)
+        preferred = next((r for r in roots if r.name.lower() == "documents"), roots[0])
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_slug = "".join(ch if ch.isalnum() else "_" for ch in subject[:28]).strip("_") or "email"
+        draft_path = preferred / "Email Drafts" / f"draft_{stamp}_{safe_slug}.md"
+        draft_md = f"# Email Draft\n\n- **To:** {to_addr or '(unspecified)'}\n- **Subject:** {subject}\n\n---\n\n{body}\n"
+        saved = self._files.create_text_file(str(draft_path), content=draft_md)
+        if not saved.ok:
+            return ToolResult(False, saved.message, "compose_email_draft", False)
+
+        note = f"Prepared email draft at {saved.path}."
+        if args.get("open_client"):
+            mailto = f"mailto:{urllib.parse.quote(to_addr)}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
+            try:
+                webbrowser.open(mailto)
+                note += " Opened default mail composer for your final review (nothing was sent automatically)."
+            except Exception as exc:
+                note += f" (Could not launch external mail app: {exc})"
+        return ToolResult(True, note, "compose_email_draft", verified=True, data={"path": saved.path})
 
     def _tool_find_duplicates(self, args: Dict[str, Any]) -> ToolResult:
         folder = str(args.get("folder_path") or "").strip()
@@ -1346,6 +1557,32 @@ class ToolManager:
             lines.append(f"{idx}. " + " == ".join(grp))
         return ToolResult(True, "\n".join(lines), "find_duplicates")
 
+    def _tool_ui_mode_control(self, args: Dict[str, Any]) -> ToolResult:
+        mode = str(args.get("mode", "toggle")).strip().lower()
+        if mode not in {"immersive", "floating", "toggle"}:
+            return ToolResult(False, f"Unsupported UI mode '{mode}'. Use 'immersive', 'floating', or 'toggle'.", "ui_mode_control", False)
+        if self._on_ui_mode_change is None:
+            return ToolResult(False, "UI mode switching is unavailable in headless mode.", "ui_mode_control", False)
+        self._on_ui_mode_change(mode)
+        label = "Immersive Holographic Fullscreen Mode" if mode == "immersive" else ("Normal Floating Mode" if mode == "floating" else "toggled HUD mode")
+        return ToolResult(True, f"Switched to {label}, sir.", "ui_mode_control")
+
+    def _tool_email_inbox(self, args: Dict[str, Any]) -> ToolResult:
+        act = str(args.get("action", "search")).strip().lower()
+        if act == "send":
+            r = self._email.send_email(
+                to=str(args.get("to", "")),
+                subject=str(args.get("subject", "")),
+                body=str(args.get("body", "")),
+                provider=str(args.get("provider", "auto")),
+            )
+            return ToolResult(ok=r.ok, message=r.message, tool_name="email_inbox", verified=r.ok)
+        if act == "summarize":
+            r = self._email.summarize_and_extract_deadlines(query=str(args.get("query", "")))
+            return ToolResult(ok=r.ok, message=r.message, tool_name="email_inbox", verified=r.ok)
+        r = self._email.search_inbox(query=str(args.get("query", "")), provider=str(args.get("provider", "auto")))
+        return ToolResult(ok=r.ok, message=r.message, tool_name="email_inbox", verified=r.ok)
+
     def _tool_analyze_clipboard(self, mode: str, question: str = "") -> ToolResult:
         clip = self._windows.read_clipboard()
         if not clip.ok:
@@ -1356,8 +1593,13 @@ class ToolManager:
         if self._gemini is None:
             return ToolResult(True, clip.message, "read_clipboard")
         guarded = wrap_untrusted_content("windows_clipboard", raw_text, security_monitor=self._monitor)
-        if mode == "explain_code":
+        m = mode.strip().lower()
+        if m == "explain_code":
             prompt = f"Explain or debug this clipboard code ({question or 'what does it do and are there bugs?'}):\n\n{guarded.wrapped_text}"
+        elif m in {"rewrite", "professional", "grammar"}:
+            prompt = f"Correct grammar and rewrite the clipboard text below cleanly and professionally:\n\n{guarded.wrapped_text}"
+        elif m in {"notes", "structured_notes", "extract"}:
+            prompt = f"Extract key points and convert this copied text into clear structured Markdown notes:\n\n{guarded.wrapped_text}"
         else:
             prompt = f"Summarize this copied text concisely:\n\n{guarded.wrapped_text}"
         ai = self._gemini.generate(prompt=prompt, temperature=0.3, max_output_tokens=900)
@@ -1421,6 +1663,12 @@ class ToolManager:
             ok, msg = self._calendar.add_event(
                 summary=str(args.get("summary", "")),
                 start_time_text=str(args.get("start_time", "")),
+                duration_minutes=int(args.get("duration_minutes", 30)),
+            )
+            return ToolResult(ok=ok, message=msg, tool_name="calendar_events", verified=ok)
+        if action == "available":
+            ok, msg, _ = self._calendar.find_available_slots(
+                target_date_text=str(args.get("start_time", "today")),
                 duration_minutes=int(args.get("duration_minutes", 30)),
             )
             return ToolResult(ok=ok, message=msg, tool_name="calendar_events", verified=ok)
